@@ -28,6 +28,7 @@ export class AIService {
 	currentNotesDir: string | null;
 	private updateQueue: Set<string>;
 	private updateTimer: NodeJS.Timeout | null;
+	enableThinking: boolean;
 
 	constructor(baseUrl: string = 'http://localhost:11434') {
 		this.baseUrl = baseUrl;
@@ -38,6 +39,7 @@ export class AIService {
 		this.currentNotesDir = null;
 		this.updateQueue = new Set();
 		this.updateTimer = null;
+		this.enableThinking = true; // Default to true for thinking models
 	}
 
 	/**
@@ -283,18 +285,66 @@ export class AIService {
 	}
 
 	/**
-	 * Get currently selected models
+	 * Set whether to enable thinking mode for thinking models
 	 */
-	getCurrentModels(): { generation: string; embedding: string } {
+	setThinkingMode(enabled: boolean): void {
+		console.log(`AIService - Setting thinking mode from '${this.enableThinking}' to '${enabled}'`);
+		this.enableThinking = enabled;
+		console.log(`AIService - Thinking mode set to: ${this.enableThinking}`);
+	}
+
+	/**
+	 * Get current thinking mode setting
+	 */
+	getThinkingMode(): boolean {
+		return this.enableThinking;
+	}
+
+	/**
+	 * Get currently selected models and thinking mode
+	 */
+	getCurrentModels(): { generation: string; embedding: string; thinking: boolean } {
 		return {
 			generation: this.model,
-			embedding: this.embeddingModel
+			embedding: this.embeddingModel,
+			thinking: this.enableThinking
 		};
 	}
 
 	/**
-	 * Get embedding for text using Ollama with caching
+	 * Filter out thinking tags from the response text
+	 * Thinking models output their reasoning between <think> and </think> tags
 	 */
+	private filterThinkingTags(text: string): string {
+		if (!text) return text;
+		
+		// Remove thinking tags and their content using regex
+		// This handles both single-line and multi-line thinking blocks
+		const thinkingRegex = /<think>[\s\S]*?<\/think>/gi;
+		const filteredText = text.replace(thinkingRegex, '').trim();
+		
+		// Clean up any extra whitespace that might be left
+		return filteredText.replace(/\n\s*\n\s*\n/g, '\n\n');
+	}
+
+	/**
+	 * Extract thinking content from the response text
+	 * Returns the content between <think> and </think> tags
+	 */
+	private extractThinkingContent(text: string): string {
+		if (!text) return '';
+		
+		const thinkingRegex = /<think>([\s\S]*?)<\/think>/gi;
+		const matches = text.match(thinkingRegex);
+		
+		if (!matches) return '';
+		
+		// Extract content from all thinking blocks and join them
+		return matches
+			.map(match => match.replace(/<\/?think>/gi, '').trim())
+			.filter(content => content.length > 0)
+			.join('\n\n');
+	}
 	async getEmbedding(text: string, filePath?: string, forceUpdate = false, autoSave = true): Promise<number[] | null> {
 		// Ensure cache is loaded
 		this.ensureCacheLoaded();
@@ -519,6 +569,22 @@ export class AIService {
 			console.log(`  - Full API URL: ${apiUrl}`);
 			console.log(`  - Model: ${this.model}`);
 			console.log(`  - Prompt length: ${prompt.length}`);
+			console.log(`  - Thinking mode: ${this.enableThinking}`);
+			
+			const requestBody: any = {
+				model: this.model,
+				prompt: prompt,
+				stream: false,
+				options: {
+					temperature: temperature,
+					num_predict: maxTokens
+				}
+			};
+
+			// Add thinking parameter for thinking models
+			if (this.enableThinking !== undefined) {
+				requestBody.think = this.enableThinking;
+			}
 			
 			const response = await requestUrl({
 				url: apiUrl,
@@ -526,21 +592,30 @@ export class AIService {
 				headers: {
 					'Content-Type': 'application/json'
 				},
-				body: JSON.stringify({
-					model: this.model,
-					prompt: prompt,
-					stream: false,
-					options: {
-						temperature: temperature,
-						num_predict: maxTokens
-					}
-				})
+				body: JSON.stringify(requestBody)
 			});
 
 			if (response.status === 200) {
 				const data = response.json;
 				console.log(`Ollama response:`, data);
-				return data.response || "";
+				
+				let result = data.response || "";
+				
+				// If thinking is enabled but we want to filter it out from the final response
+				if (this.enableThinking && result) {
+					const thinkingContent = this.extractThinkingContent(result);
+					if (thinkingContent) {
+						console.log(`Extracted thinking content (${thinkingContent.length} chars):`, 
+							thinkingContent.substring(0, 200) + (thinkingContent.length > 200 ? '...' : ''));
+					}
+					
+					// Filter out thinking tags for the final response
+					result = this.filterThinkingTags(result);
+					console.log(`Filtered response (${result.length} chars):`, 
+						result.substring(0, 200) + (result.length > 200 ? '...' : ''));
+				}
+				
+				return result;
 			} else {
 				console.error(`Ollama error status: ${response.status}`, response);
 				if (response.status === 404) {
@@ -560,6 +635,89 @@ export class AIService {
 				return `Error: Cannot connect to Ollama. Please ensure Ollama is running on ${this.baseUrl}`;
 			}
 			return `Error connecting to Ollama: ${error}. Check your connection and model selection.`;
+		}
+	}
+
+	/**
+	 * Generate text using Ollama with detailed thinking information
+	 * Returns both the response and thinking content separately
+	 */
+	async generateTextWithThinking(prompt: string, temperature = 0.7, maxTokens = 500): Promise<{
+		response: string;
+		thinking: string;
+		hasThinking: boolean;
+	}> {
+		try {
+			// Validate that we have a model set
+			if (!this.model || this.model.trim() === '') {
+				console.error('AIService - No generation model set!');
+				return {
+					response: 'Error: No generation model configured. Please select a model in the plugin settings.',
+					thinking: '',
+					hasThinking: false
+				};
+			}
+			
+			const apiUrl = `${this.baseUrl}/api/generate`;
+			console.log(`AIService - Calling Ollama with thinking details:`);
+			console.log(`  - Model: ${this.model}`);
+			console.log(`  - Thinking mode: ${this.enableThinking}`);
+			
+			const requestBody: any = {
+				model: this.model,
+				prompt: prompt,
+				stream: false,
+				options: {
+					temperature: temperature,
+					num_predict: maxTokens
+				}
+			};
+
+			// Add thinking parameter for thinking models
+			if (this.enableThinking !== undefined) {
+				requestBody.think = this.enableThinking;
+			}
+			
+			const response = await requestUrl({
+				url: apiUrl,
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json'
+				},
+				body: JSON.stringify(requestBody)
+			});
+
+			if (response.status === 200) {
+				const data = response.json;
+				const fullResponse = data.response || "";
+				
+				// Extract thinking content if present
+				const thinkingContent = this.extractThinkingContent(fullResponse);
+				const filteredResponse = this.filterThinkingTags(fullResponse);
+				
+				return {
+					response: filteredResponse,
+					thinking: thinkingContent,
+					hasThinking: thinkingContent.length > 0
+				};
+			} else {
+				const errorMsg = response.status === 404 
+					? `Error: Model '${this.model}' not found. Please check if the model is installed.`
+					: `Error: Ollama returned status ${response.status}. Model '${this.model}' may have issues.`;
+				
+				return {
+					response: errorMsg,
+					thinking: '',
+					hasThinking: false
+				};
+			}
+		} catch (error) {
+			console.error(`Error connecting to Ollama:`, error);
+			return {
+				response: `Error connecting to Ollama: ${error}. Check your connection and model selection.`,
+				thinking: '',
+				hasThinking: false
+			};
 		}
 	}
 
@@ -851,5 +1009,45 @@ Use proper markdown formatting.`;
 
 		console.log(`Cache rebuild completed. Processed: ${processed}, Errors: ${errors}, Total cache entries: ${Object.keys(this.embeddingsCache).length}`);
 		return errors === 0;
+	}
+
+	/**
+	 * Test thinking mode functionality with a simple prompt
+	 * Useful for debugging and demonstrating thinking models
+	 */
+	async testThinkingMode(prompt: string = "Explain the concept of recursion in programming"): Promise<{
+		withThinking: { response: string; thinking: string; hasThinking: boolean };
+		withoutThinking: { response: string; thinking: string; hasThinking: boolean };
+	}> {
+		console.log(`Testing thinking mode with prompt: ${prompt}`);
+		
+		// Save current thinking state
+		const originalThinking = this.enableThinking;
+		
+		try {
+			// Test with thinking enabled
+			this.setThinkingMode(true);
+			const withThinking = await this.generateTextWithThinking(prompt, 0.7, 300);
+			
+			// Test with thinking disabled
+			this.setThinkingMode(false);
+			const withoutThinking = await this.generateTextWithThinking(prompt, 0.7, 300);
+			
+			// Restore original thinking state
+			this.setThinkingMode(originalThinking);
+			
+			console.log('Thinking mode test results:');
+			console.log('  With thinking - Has thinking:', withThinking.hasThinking);
+			console.log('  Without thinking - Has thinking:', withoutThinking.hasThinking);
+			
+			return {
+				withThinking,
+				withoutThinking
+			};
+		} catch (error) {
+			// Ensure original state is restored even if there's an error
+			this.setThinkingMode(originalThinking);
+			throw error;
+		}
 	}
 }

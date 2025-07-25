@@ -98,6 +98,7 @@ interface AIMarkdownAssistantSettings {
 	availableModels: string[];
 	lastModelRefresh: number;
 	textInputBuffer: string[];
+	enableThinking: boolean;
 }
 
 const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
@@ -108,7 +109,8 @@ const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
 	maxSimilarNotes: 5,
 	availableModels: [],
 	lastModelRefresh: 0,
-	textInputBuffer: []
+	textInputBuffer: [],
+	enableThinking: true
 };
 
 const VIEW_TYPE_AI_ASSISTANT = "ai-assistant-sidebar";
@@ -127,8 +129,10 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		console.log('AI Assistant - Setting models after initialization:');
 		console.log('  - Generation model:', this.settings.generationModel);
 		console.log('  - Embedding model:', this.settings.embeddingModel);
+		console.log('  - Thinking mode:', this.settings.enableThinking);
 		this.aiService.setGenerationModel(this.settings.generationModel);
 		this.aiService.setEmbeddingModel(this.settings.embeddingModel);
+		this.aiService.setThinkingMode(this.settings.enableThinking);
 
 		// Set the vault path for the AI service
 		const vaultPath = (this.app.vault.adapter as any).basePath;
@@ -315,8 +319,10 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			this.aiService.baseUrl = this.settings.ollamaUrl;
 			console.log('AI Assistant - Setting generation model in AI service to:', this.settings.generationModel);
 			console.log('AI Assistant - Setting embedding model in AI service to:', this.settings.embeddingModel);
+			console.log('AI Assistant - Setting thinking mode in AI service to:', this.settings.enableThinking);
 			this.aiService.setGenerationModel(this.settings.generationModel);
 			this.aiService.setEmbeddingModel(this.settings.embeddingModel);
+			this.aiService.setThinkingMode(this.settings.enableThinking);
 		}
 		// Update sidebar display when settings change
 		this.updateSidebarModelDisplay();
@@ -2383,6 +2389,18 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 				cls: 'warning-text'
 			});
 		}
+
+		// Thinking mode setting
+		new Setting(containerEl)
+			.setName('Enable Thinking Mode')
+			.setDesc('Enable thinking mode for compatible models (e.g., DeepSeek-R1). When enabled, models will show their reasoning process, which will be filtered out from the final response.')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.enableThinking)
+				.onChange(async (value) => {
+					this.plugin.settings.enableThinking = value;
+					await this.plugin.saveSettings();
+					new Notice(`Thinking mode ${value ? 'enabled' : 'disabled'}`);
+				}));
 
 		containerEl.createEl('h3', { text: 'General Settings' });
 
