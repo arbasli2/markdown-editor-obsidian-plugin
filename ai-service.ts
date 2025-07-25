@@ -869,12 +869,23 @@ ${content.substring(0, 4000)}`;
 	}
 
 	/**
-	 * Polish and improve content
+	 * Polish and improve content with different styling options
 	 */
-	async polishContent(content: string): Promise<string> {
-		const prompt = `Please improve the clarity, grammar, and readability of this text while maintaining its original meaning and tone.
-Make it more professional and well-structured:
+	async polishContent(content: string, style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard'): Promise<string> {
+		const stylePrompts = {
+			concise: "Make the content concise and to the point while preserving all key information.",
+			detailed: "Expand on the content to make it more detailed and comprehensive.",
+			technical: "Make the content more technical and precise, using appropriate terminology.",
+			casual: "Make the content more conversational and easy to read.",
+			standard: "Improve the clarity and readability of the content while fixing any grammatical errors."
+		};
+		
+		const styleInstruction = stylePrompts[style] || stylePrompts.standard;
+		
+		const prompt = `Please polish and improve the following markdown content. ${styleInstruction}
+Preserve all markdown formatting and structure. Return only the improved content without any additional comments.
 
+Content:
 ${content}`;
 
 		// Use configurable token limits from settings

@@ -244,9 +244,62 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'polish-content',
-			name: 'Polish Content',
+			name: 'Polish Content (Select Style)',
 			callback: () => {
-				this.polishContent();
+				new StyleSelectionModal(this.app, (style) => {
+					this.polishContentWithStyle(style);
+				}).open();
+			}
+		});
+
+		// Add individual polish commands for quick access
+		this.addCommand({
+			id: 'polish-content-standard',
+			name: 'Polish Content - Standard',
+			callback: () => {
+				this.polishContentWithStyle('standard');
+			}
+		});
+
+		this.addCommand({
+			id: 'polish-content-concise',
+			name: 'Polish Content - Make Concise',
+			callback: () => {
+				this.polishContentWithStyle('concise');
+			}
+		});
+
+		this.addCommand({
+			id: 'polish-content-detailed',
+			name: 'Polish Content - Make Detailed',
+			callback: () => {
+				this.polishContentWithStyle('detailed');
+			}
+		});
+
+		this.addCommand({
+			id: 'polish-content-technical',
+			name: 'Polish Content - Make Technical',
+			callback: () => {
+				this.polishContentWithStyle('technical');
+			}
+		});
+
+		this.addCommand({
+			id: 'polish-content-casual',
+			name: 'Polish Content - Make Casual',
+			callback: () => {
+				this.polishContentWithStyle('casual');
+			}
+		});
+
+		this.addCommand({
+			id: 'generate-note-template',
+			name: 'Generate Note Template',
+			callback: async () => {
+				// Allow user to optionally provide context for the template
+				const context = await this.showTextInputModal("Enter context or topic for the template (optional):");
+				await this.generateNoteTemplate(context || '');
 			}
 		});
 
@@ -927,8 +980,21 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 	}
 
 	async polishContent(editor?: Editor) {
+		// Use default style for backward compatibility
+		await this.polishContentWithStyle('standard', editor);
+	}
+
+	async polishContentWithStyle(style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard', editor?: Editor) {
 		// Show progress notice immediately before any operations
-		const loadingNotice = new Notice(`✨ Polishing content using AI...`, 0);
+		const styleNames = {
+			standard: 'Standard',
+			concise: 'Concise',
+			detailed: 'Detailed', 
+			technical: 'Technical',
+			casual: 'Casual'
+		};
+		
+		const loadingNotice = new Notice(`✨ Polishing content (${styleNames[style]} style) using AI...`, 0);
 		
 		const contentData = await this.getContentWithFallback('polish content');
 		if (!contentData.content) {
@@ -938,20 +1004,42 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		}
 
 		try {
-			const polished = await this.aiService.polishContent(contentData.content);
+			const polished = await this.aiService.polishContent(contentData.content, style);
 			
 			// Hide loading notice
 			loadingNotice.hide();
 			
 			if (polished && polished !== contentData.content) {
-				new Notice('✅ Content polished successfully!');
-				new SuggestionModal(this.app, 'Polished Content', polished, 'polish', contentData.editor || editor).open();
+				new Notice(`✅ Content polished successfully (${styleNames[style]} style)!`);
+				new SuggestionModal(this.app, `Polished Content (${styleNames[style]})`, polished, 'polish', contentData.editor || editor).open();
 			} else {
 				new Notice('❌ No improvements suggested');
 			}
 		} catch (error) {
 			loadingNotice.hide();
 			new Notice(`❌ Error polishing content: ${error}`);
+		}
+	}
+
+	async generateNoteTemplate(context?: string) {
+		// Show progress notice immediately before any operations
+		const loadingNotice = new Notice(`📝 Generating note template using AI...`, 0);
+		
+		try {
+			const template = await this.aiService.generateNoteTemplate(context || '');
+			
+			// Hide loading notice
+			loadingNotice.hide();
+			
+			if (template) {
+				new Notice('✅ Note template generated successfully!');
+				new SuggestionModal(this.app, 'Generated Note Template', template, 'template', null).open();
+			} else {
+				new Notice('❌ No template generated');
+			}
+		} catch (error) {
+			loadingNotice.hide();
+			new Notice(`❌ Error generating template: ${error}`);
 		}
 	}
 
@@ -1452,18 +1540,48 @@ class AIAssistantView extends ItemView {
 			e.preventDefault();
 			e.stopPropagation();
 			
+			// Show style selection modal instead of directly polishing
+			new StyleSelectionModal(this.plugin.app, async (style) => {
+				// Show loading state
+				const originalText = polishBtn.textContent;
+				polishBtn.textContent = "✨ Polishing...";
+				polishBtn.disabled = true;
+				
+				try {
+					// Use the same robust content capture method as the command palette
+					await this.plugin.polishContentWithStyle(style);
+				} finally {
+					// Restore button state
+					polishBtn.textContent = originalText;
+					polishBtn.disabled = false;
+				}
+			}).open();
+		});
+
+		const templateBtn = analysisContent.createEl("button", { text: "Generate Template", cls: "ai-button" });
+		
+		// Prevent default behavior that clears selection
+		templateBtn.addEventListener("mousedown", (e: Event) => {
+			e.preventDefault();
+		});
+		
+		templateBtn.addEventListener("click", async (e: Event) => {
+			e.preventDefault();
+			e.stopPropagation();
+			
 			// Show loading state
-			const originalText = polishBtn.textContent;
-			polishBtn.textContent = "✨ Polishing...";
-			polishBtn.disabled = true;
+			const originalText = templateBtn.textContent;
+			templateBtn.textContent = "📝 Generating...";
+			templateBtn.disabled = true;
 			
 			try {
-				// Use the same robust content capture method as the command palette
-				await this.plugin.polishContent();
+				// Ask for optional context
+				const context = await this.plugin.showTextInputModal("Enter context or topic for the template (optional):");
+				await this.plugin.generateNoteTemplate(context || '');
 			} finally {
 				// Restore button state
-				polishBtn.textContent = originalText;
-				polishBtn.disabled = false;
+				templateBtn.textContent = originalText;
+				templateBtn.disabled = false;
 			}
 		});
 
@@ -1852,6 +1970,13 @@ class SuggestionModal extends Modal {
 					new Notice("Content inserted");
 					this.close();
 				});
+			} else if (this.type === 'template') {
+				const insertBtn = buttonContainer.createEl("button", { text: "Insert at Cursor", cls: "mod-cta" });
+				insertBtn.addEventListener("click", () => {
+					this.editor!.replaceSelection(this.suggestion);
+					new Notice("Template inserted");
+					this.close();
+				});
 			} else {
 				const insertBtn = buttonContainer.createEl("button", { text: "Insert at Cursor", cls: "mod-cta" });
 				insertBtn.addEventListener("click", () => {
@@ -1860,6 +1985,22 @@ class SuggestionModal extends Modal {
 					this.close();
 				});
 			}
+		}
+
+		// For templates, always show the option to create a new note
+		if (this.type === 'template' || this.type === 'template-input') {
+			const newNoteBtn = buttonContainer.createEl("button", { text: "Create New Note", cls: "mod-cta" });
+			newNoteBtn.addEventListener("click", async () => {
+				try {
+					// Create a new note with the template content
+					const newFile = await this.app.vault.create(`Untitled-${Date.now()}.md`, this.suggestion);
+					await this.app.workspace.getLeaf().openFile(newFile);
+					new Notice("New note created with template");
+				} catch (error) {
+					new Notice(`Error creating new note: ${error}`);
+				}
+				this.close();
+			});
 		}
 
 		const closeBtn = buttonContainer.createEl("button", { text: "Close" });
@@ -2038,6 +2179,103 @@ class TextInputModal extends Modal {
 	}
 }
 
+// Modal for selecting polishing style
+class StyleSelectionModal extends Modal {
+	onSubmit: (style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard') => void;
+
+	constructor(app: App, onSubmit: (style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard') => void) {
+		super(app);
+		this.onSubmit = onSubmit;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: "Select Polishing Style" });
+
+		const styleOptions = [
+			{ value: 'standard', name: 'Standard', description: 'Improve clarity and readability while fixing grammatical errors' },
+			{ value: 'concise', name: 'Concise', description: 'Make content brief and to the point while preserving key information' },
+			{ value: 'detailed', name: 'Detailed', description: 'Expand content to be more comprehensive and thorough' },
+			{ value: 'technical', name: 'Technical', description: 'Make content more technical and precise with appropriate terminology' },
+			{ value: 'casual', name: 'Casual', description: 'Make content more conversational and easy to read' }
+		];
+
+		const container = contentEl.createEl("div", { cls: "style-selection-container" });
+		container.style.marginTop = "20px";
+
+		styleOptions.forEach(option => {
+			const styleButton = container.createEl("button", { 
+				cls: "style-option-button"
+			});
+			styleButton.style.width = "100%";
+			styleButton.style.padding = "15px";
+			styleButton.style.margin = "5px 0";
+			styleButton.style.textAlign = "left";
+			styleButton.style.border = "1px solid var(--background-modifier-border)";
+			styleButton.style.borderRadius = "5px";
+			styleButton.style.background = "var(--background-primary)";
+			styleButton.style.cursor = "pointer";
+			styleButton.style.transition = "all 0.2s";
+
+			const titleEl = styleButton.createEl("div", { 
+				text: option.name,
+				cls: "style-option-title"
+			});
+			titleEl.style.fontWeight = "bold";
+			titleEl.style.fontSize = "1.1em";
+			titleEl.style.display = "block";
+			titleEl.style.marginBottom = "0px";
+			titleEl.style.paddingBottom = "12px";
+
+			// Add a visual separator
+			const separatorEl = styleButton.createEl("div");
+			separatorEl.style.height = "8px";
+			separatorEl.style.width = "100%";
+
+			const descEl = styleButton.createEl("div", { 
+				text: option.description,
+				cls: "style-option-description"
+			});
+			descEl.style.fontSize = "0.9em";
+			descEl.style.color = "var(--text-muted)";
+			descEl.style.lineHeight = "1.4";
+			descEl.style.display = "block";
+			descEl.style.paddingTop = "0px";
+
+			styleButton.addEventListener("mouseenter", () => {
+				styleButton.style.backgroundColor = "var(--background-modifier-hover)";
+				styleButton.style.borderColor = "var(--background-modifier-border-hover)";
+			});
+
+			styleButton.addEventListener("mouseleave", () => {
+				styleButton.style.backgroundColor = "var(--background-primary)";
+				styleButton.style.borderColor = "var(--background-modifier-border)";
+			});
+
+			styleButton.addEventListener("click", () => {
+				this.close();
+				this.onSubmit(option.value as any);
+			});
+		});
+
+		// Cancel button
+		const cancelButton = container.createEl("button", { 
+			text: "Cancel",
+			cls: "ai-button-secondary"
+		});
+		cancelButton.style.width = "100%";
+		cancelButton.style.marginTop = "10px";
+		cancelButton.addEventListener("click", () => {
+			this.close();
+		});
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
 // Modal for analyzing entered text
 class TextAnalysisModal extends Modal {
 	content: string;
@@ -2127,6 +2365,22 @@ class TextAnalysisModal extends Modal {
 				}
 			} catch (error) {
 				new Notice(`Error polishing content: ${error}`);
+			}
+		});
+
+		const templateBtn = buttonContainer.createEl("button", { text: "Generate Template", cls: "ai-button" });
+		templateBtn.addEventListener("click", async () => {
+			this.close();
+			try {
+				new Notice('Generating note template...');
+				const template = await this.plugin.aiService.generateNoteTemplate(this.content);
+				if (template) {
+					new SuggestionModal(this.app, 'Generated Note Template', template, 'template-input', null).open();
+				} else {
+					new Notice('No template generated');
+				}
+			} catch (error) {
+				new Notice(`Error generating template: ${error}`);
 			}
 		});
 
