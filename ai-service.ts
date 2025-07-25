@@ -29,6 +29,7 @@ export class AIService {
 	private updateQueue: Set<string>;
 	private updateTimer: NodeJS.Timeout | null;
 	enableThinking: boolean;
+	settings: any; // Will hold plugin settings reference
 
 	constructor(baseUrl: string = 'http://localhost:11434') {
 		this.baseUrl = baseUrl;
@@ -40,6 +41,7 @@ export class AIService {
 		this.updateQueue = new Set();
 		this.updateTimer = null;
 		this.enableThinking = true; // Default to true for thinking models
+		this.settings = null; // Will be set by plugin
 	}
 
 	/**
@@ -282,6 +284,39 @@ export class AIService {
 		this.embeddingModel = modelName;
 		console.log(`AIService - Embedding model set to: ${this.embeddingModel}`);
 		// Note: Model preferences are now saved via the main plugin settings, not here
+	}
+
+	/**
+	 * Set the plugin settings reference for accessing token limits
+	 */
+	setSettings(settings: any): void {
+		this.settings = settings;
+	}
+
+	/**
+	 * Get token limit for a specific operation
+	 */
+	private getTokenLimit(operation: 'tagSuggestion' | 'titleSuggestion' | 'summarization' | 'polishing' | 'noteTemplate'): number {
+		// If unlimited tokens is enabled, return undefined (no limit)
+		if (this.settings?.useUnlimitedTokens) {
+			return undefined;
+		}
+
+		// If no settings available, use hard-coded defaults
+		if (!this.settings?.tokenLimits) {
+			const defaults = {
+				tagSuggestion: { thinking: 500, nonThinking: 100 },
+				titleSuggestion: { thinking: 150, nonThinking: 50 },
+				summarization: { thinking: 400, nonThinking: 200 },
+				polishing: { thinking: 1200, nonThinking: 1000 },
+				noteTemplate: { thinking: 600, nonThinking: 500 }
+			};
+			return this.enableThinking ? defaults[operation].thinking : defaults[operation].nonThinking;
+		}
+
+		// Use configured settings
+		const tokenConfig = this.settings.tokenLimits[operation];
+		return this.enableThinking ? tokenConfig.thinking : tokenConfig.nonThinking;
 	}
 
 	/**
@@ -555,7 +590,7 @@ export class AIService {
 	/**
 	 * Generate text using Ollama
 	 */
-	async generateText(prompt: string, temperature = 0.7, maxTokens = 500): Promise<string> {
+	async generateText(prompt: string, temperature = 0.7, maxTokens: number | undefined = 500): Promise<string> {
 		try {
 			// Validate that we have a model set
 			if (!this.model || this.model.trim() === '') {
@@ -570,16 +605,21 @@ export class AIService {
 			console.log(`  - Model: ${this.model}`);
 			console.log(`  - Prompt length: ${prompt.length}`);
 			console.log(`  - Thinking mode: ${this.enableThinking}`);
+			console.log(`  - Max tokens: ${maxTokens || 'unlimited'}`);
 			
 			const requestBody: any = {
 				model: this.model,
 				prompt: prompt,
 				stream: false,
 				options: {
-					temperature: temperature,
-					num_predict: maxTokens
+					temperature: temperature
 				}
 			};
+
+			// Only set num_predict if maxTokens is defined (not unlimited)
+			if (maxTokens !== undefined) {
+				requestBody.options.num_predict = maxTokens;
+			}
 
 			// Add thinking parameter for thinking models
 			if (this.enableThinking !== undefined) {
@@ -601,18 +641,27 @@ export class AIService {
 				
 				let result = data.response || "";
 				
-				// If thinking is enabled but we want to filter it out from the final response
-				if (this.enableThinking && result) {
-					const thinkingContent = this.extractThinkingContent(result);
-					if (thinkingContent) {
-						console.log(`Extracted thinking content (${thinkingContent.length} chars):`, 
-							thinkingContent.substring(0, 200) + (thinkingContent.length > 200 ? '...' : ''));
+				// For thinking models, log if response is empty but thinking content exists
+				if (this.enableThinking) {
+					if (!result && data.thinking) {
+						console.log(`Warning: Empty response but thinking content found. This may indicate token limit was reached.`);
+						console.log(`Thinking content (${data.thinking.length} chars):`, 
+							data.thinking.substring(0, 200) + (data.thinking.length > 200 ? '...' : ''));
+						// Do not use thinking content as fallback - if response is empty, result stays empty
 					}
 					
-					// Filter out thinking tags for the final response
-					result = this.filterThinkingTags(result);
-					console.log(`Filtered response (${result.length} chars):`, 
-						result.substring(0, 200) + (result.length > 200 ? '...' : ''));
+					if (result) {
+						const thinkingContent = this.extractThinkingContent(result);
+						if (thinkingContent) {
+							console.log(`Extracted thinking content (${thinkingContent.length} chars):`, 
+								thinkingContent.substring(0, 200) + (thinkingContent.length > 200 ? '...' : ''));
+						}
+						
+						// Filter out thinking tags for the final response
+						result = this.filterThinkingTags(result);
+						console.log(`Filtered response (${result.length} chars):`, 
+							result.substring(0, 200) + (result.length > 200 ? '...' : ''));
+					}
 				}
 				
 				return result;
@@ -642,7 +691,7 @@ export class AIService {
 	 * Generate text using Ollama with detailed thinking information
 	 * Returns both the response and thinking content separately
 	 */
-	async generateTextWithThinking(prompt: string, temperature = 0.7, maxTokens = 500): Promise<{
+	async generateTextWithThinking(prompt: string, temperature = 0.7, maxTokens: number | undefined = 500): Promise<{
 		response: string;
 		thinking: string;
 		hasThinking: boolean;
@@ -662,16 +711,21 @@ export class AIService {
 			console.log(`AIService - Calling Ollama with thinking details:`);
 			console.log(`  - Model: ${this.model}`);
 			console.log(`  - Thinking mode: ${this.enableThinking}`);
+			console.log(`  - Max tokens: ${maxTokens || 'unlimited'}`);
 			
 			const requestBody: any = {
 				model: this.model,
 				prompt: prompt,
 				stream: false,
 				options: {
-					temperature: temperature,
-					num_predict: maxTokens
+					temperature: temperature
 				}
 			};
+
+			// Only set num_predict if maxTokens is defined (not unlimited)
+			if (maxTokens !== undefined) {
+				requestBody.options.num_predict = maxTokens;
+			}
 
 			// Add thinking parameter for thinking models
 			if (this.enableThinking !== undefined) {
@@ -690,15 +744,32 @@ export class AIService {
 			if (response.status === 200) {
 				const data = response.json;
 				const fullResponse = data.response || "";
+				const thinkingContent = data.thinking || "";
 				
-				// Extract thinking content if present
-				const thinkingContent = this.extractThinkingContent(fullResponse);
-				const filteredResponse = this.filterThinkingTags(fullResponse);
+				// For thinking models, the response structure might be:
+				// - data.response: the final answer (might be empty if cut off)
+				// - data.thinking: the reasoning process
+				
+				let filteredResponse = "";
+				let extractedThinking = "";
+				
+				if (fullResponse) {
+					// If we have a response, extract thinking tags and filter them
+					extractedThinking = this.extractThinkingContent(fullResponse);
+					filteredResponse = this.filterThinkingTags(fullResponse);
+				} else if (thinkingContent) {
+					// If response is empty but we have thinking content,
+					// the model was likely cut off. Log this but don't use thinking as response.
+					extractedThinking = thinkingContent;
+					console.log(`Warning: Empty response but thinking content found (${thinkingContent.length} chars). Model may have been cut off.`);
+					// Leave filteredResponse as empty string - don't use thinking content as fallback
+					filteredResponse = "";
+				}
 				
 				return {
 					response: filteredResponse,
-					thinking: thinkingContent,
-					hasThinking: thinkingContent.length > 0
+					thinking: extractedThinking,
+					hasThinking: extractedThinking.length > 0
 				};
 			} else {
 				const errorMsg = response.status === 404 
@@ -726,7 +797,13 @@ export class AIService {
 	 */
 	async suggestTags(content: string): Promise<string[]> {
 		console.log(`suggestTags called with content length: ${content.length}`);
-		const prompt = `Below is the content of a markdown note. Please suggest 3-5 relevant tags for this content.
+		
+		// For thinking models, use a more direct prompt to avoid cutoff
+		const prompt = this.enableThinking ? 
+			`Suggest exactly 3-5 tags for this content. Use underscores for multi-word tags. Add # before each tag. Format: #tag1, #tag2, #tag3
+
+Content: ${content.substring(0, 1500)}` :
+			`Below is the content of a markdown note. Please suggest 3-5 relevant tags for this content.
 IMPORTANT: If a tag consists of multiple words, connect them with underscores (e.g., "machine_learning" instead of "machine learning").
 Return only the tags as a comma-separated list, without any additional explanation. important: add a '#' before each tag.
 
@@ -734,7 +811,9 @@ Content:
 ${content.substring(0, 2000)}`;
 
 		console.log(`Calling generateText with prompt length: ${prompt.length}`);
-		const result = await this.generateText(prompt, 0.5, 100);
+		// Use configurable token limits from settings
+		const maxTokens = this.getTokenLimit('tagSuggestion');
+		const result = await this.generateText(prompt, 0.5, maxTokens);
 		console.log(`generateText result:`, result);
 		
 		if (result && !result.startsWith("Error")) {
@@ -761,7 +840,9 @@ Return only the title, without quotation marks or additional explanation.
 Content:
 ${content.substring(0, 2000)}`;
 
-		const result = await this.generateText(prompt, 0.5, 50);
+		// Use configurable token limits from settings
+		const maxTokens = this.getTokenLimit('titleSuggestion');
+		const result = await this.generateText(prompt, 0.5, maxTokens);
 		if (result && !result.startsWith("Error")) {
 			return result.trim().replace(/^["']|["']$/g, '');
 		}
@@ -778,7 +859,9 @@ Keep it to 2-3 sentences that capture the main points.
 Content:
 ${content.substring(0, 4000)}`;
 
-		const result = await this.generateText(prompt, 0.5, 200);
+		// Use configurable token limits from settings
+		const maxTokens = this.getTokenLimit('summarization');
+		const result = await this.generateText(prompt, 0.5, maxTokens);
 		if (result && !result.startsWith("Error")) {
 			return result.trim();
 		}
@@ -794,7 +877,9 @@ Make it more professional and well-structured:
 
 ${content}`;
 
-		const result = await this.generateText(prompt, 0.3, 1000);
+		// Use configurable token limits from settings
+		const maxTokens = this.getTokenLimit('polishing');
+		const result = await this.generateText(prompt, 0.3, maxTokens);
 		if (result && !result.startsWith("Error")) {
 			return result.trim();
 		}
@@ -810,7 +895,9 @@ ${context ? `The context or topic is: ${context}` : "Make it a general-purpose n
 Include appropriate sections, headings, and placeholders.
 Use proper markdown formatting.`;
 
-		const result = await this.generateText(prompt, 0.7, 500);
+		// Use configurable token limits from settings
+		const maxTokens = this.getTokenLimit('noteTemplate');
+		const result = await this.generateText(prompt, 0.7, maxTokens);
 		if (result && !result.startsWith("Error")) {
 			return result;
 		}
@@ -1051,3 +1138,4 @@ Use proper markdown formatting.`;
 		}
 	}
 }
+ 

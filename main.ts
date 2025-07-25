@@ -99,6 +99,38 @@ interface AIMarkdownAssistantSettings {
 	lastModelRefresh: number;
 	textInputBuffer: string[];
 	enableThinking: boolean;
+	// Token limits for different operations
+	tokenLimits: {
+		// Tag suggestion tokens
+		tagSuggestion: {
+			thinking: number;
+			nonThinking: number;
+		};
+		// Title suggestion tokens  
+		titleSuggestion: {
+			thinking: number;
+			nonThinking: number;
+		};
+		// Content summarization tokens
+		summarization: {
+			thinking: number;
+			nonThinking: number;
+		};
+		// Text polishing tokens
+		polishing: {
+			thinking: number;
+			nonThinking: number;
+		};
+		// Note template generation tokens
+		noteTemplate: {
+			thinking: number;
+			nonThinking: number;
+		};
+	};
+	// Option to use unlimited tokens (no max token limit)
+	useUnlimitedTokens: boolean;
+	// UI state for collapsible sections
+	tokenLimitsCollapsed: boolean;
 }
 
 const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
@@ -110,7 +142,32 @@ const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
 	availableModels: [],
 	lastModelRefresh: 0,
 	textInputBuffer: [],
-	enableThinking: true
+	enableThinking: true,
+	// Default token limits for different operations
+	tokenLimits: {
+		tagSuggestion: {
+			thinking: 500,
+			nonThinking: 100
+		},
+		titleSuggestion: {
+			thinking: 150,
+			nonThinking: 50
+		},
+		summarization: {
+			thinking: 400,
+			nonThinking: 200
+		},
+		polishing: {
+			thinking: 1200,
+			nonThinking: 1000
+		},
+		noteTemplate: {
+			thinking: 600,
+			nonThinking: 500
+		}
+	},
+	useUnlimitedTokens: false,
+	tokenLimitsCollapsed: true  // Start collapsed to reduce clutter
 };
 
 const VIEW_TYPE_AI_ASSISTANT = "ai-assistant-sidebar";
@@ -126,6 +183,8 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		// Initialize AI service
 		console.log('AI Assistant - Initializing AI service with URL:', this.settings.ollamaUrl);
 		this.aiService = new AIService(this.settings.ollamaUrl);
+		// Set settings reference for token limits configuration
+		this.aiService.setSettings(this.settings);
 		console.log('AI Assistant - Setting models after initialization:');
 		console.log('  - Generation model:', this.settings.generationModel);
 		console.log('  - Embedding model:', this.settings.embeddingModel);
@@ -298,6 +357,19 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		const loadedData = await this.loadData();
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
 		
+		// Migration: Ensure tokenLimits structure exists for existing installations
+		if (!this.settings.tokenLimits) {
+			this.settings.tokenLimits = DEFAULT_SETTINGS.tokenLimits;
+		} else {
+			// Ensure all tokenLimits properties exist
+			this.settings.tokenLimits = Object.assign({}, DEFAULT_SETTINGS.tokenLimits, this.settings.tokenLimits);
+		}
+		
+		// Migration: Ensure UI state properties exist
+		if (this.settings.tokenLimitsCollapsed === undefined) {
+			this.settings.tokenLimitsCollapsed = DEFAULT_SETTINGS.tokenLimitsCollapsed;
+		}
+		
 		// Load text input buffer from settings
 		AIMarkdownAssistantPlugin.textInputBuffer = this.settings.textInputBuffer || [];
 		
@@ -317,6 +389,8 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		// Update AI service when settings change
 		if (this.aiService) {
 			this.aiService.baseUrl = this.settings.ollamaUrl;
+			// Update settings reference for token limits
+			this.aiService.setSettings(this.settings);
 			console.log('AI Assistant - Setting generation model in AI service to:', this.settings.generationModel);
 			console.log('AI Assistant - Setting embedding model in AI service to:', this.settings.embeddingModel);
 			console.log('AI Assistant - Setting thinking mode in AI service to:', this.settings.enableThinking);
@@ -2401,6 +2475,212 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 					await this.plugin.saveSettings();
 					new Notice(`Thinking mode ${value ? 'enabled' : 'disabled'}`);
 				}));
+
+		// Token Limits Section - Collapsible
+		const tokenLimitsHeaderEl = containerEl.createEl('div', { 
+			cls: 'setting-item',
+			attr: { style: 'padding: 12px 0; border-bottom: 1px solid var(--background-modifier-border); cursor: pointer; display: flex; align-items: center; justify-content: space-between;' }
+		});
+		
+		const headerTextEl = tokenLimitsHeaderEl.createEl('h3', { 
+			text: 'Token Limits Configuration',
+			attr: { style: 'margin: 0; flex: 1;' }
+		});
+		
+		const toggleIconEl = tokenLimitsHeaderEl.createEl('span', {
+			text: this.plugin.settings.tokenLimitsCollapsed ? '▶' : '▼',
+			attr: { style: 'font-size: 12px; margin-left: 8px; transition: transform 0.2s ease;' }
+		});
+
+		const tokenLimitsContentEl = containerEl.createEl('div', {
+			attr: { 
+				style: this.plugin.settings.tokenLimitsCollapsed ? 'display: none;' : 'display: block;'
+			}
+		});
+
+		// Click handler for the header
+		tokenLimitsHeaderEl.addEventListener('click', async () => {
+			this.plugin.settings.tokenLimitsCollapsed = !this.plugin.settings.tokenLimitsCollapsed;
+			await this.plugin.saveSettings();
+			
+			// Update the icon
+			toggleIconEl.textContent = this.plugin.settings.tokenLimitsCollapsed ? '▶' : '▼';
+			
+			// Toggle content visibility
+			tokenLimitsContentEl.style.display = this.plugin.settings.tokenLimitsCollapsed ? 'none' : 'block';
+		});
+
+		// Unlimited tokens option
+		new Setting(tokenLimitsContentEl)
+			.setName('Use Unlimited Tokens')
+			.setDesc('Remove token limits for all operations. This may result in longer generation times and higher resource usage.')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.useUnlimitedTokens)
+				.onChange(async (value) => {
+					this.plugin.settings.useUnlimitedTokens = value;
+					await this.plugin.saveSettings();
+					// Refresh display to show/hide token limit controls
+					this.display();
+				}));
+
+		// Only show token limit controls if unlimited tokens is disabled
+		if (!this.plugin.settings.useUnlimitedTokens) {
+			// Reset to defaults button
+			new Setting(tokenLimitsContentEl)
+				.setName('Reset Token Limits')
+				.setDesc('Reset all token limits to default values')
+				.addButton(button => button
+					.setButtonText('Reset to Defaults')
+					.onClick(async () => {
+						// Reset token limits to default values
+						this.plugin.settings.tokenLimits = {
+							tagSuggestion: { thinking: 500, nonThinking: 100 },
+							titleSuggestion: { thinking: 150, nonThinking: 50 },
+							summarization: { thinking: 400, nonThinking: 200 },
+							polishing: { thinking: 1200, nonThinking: 1000 },
+							noteTemplate: { thinking: 600, nonThinking: 500 }
+						};
+						await this.plugin.saveSettings();
+						// Refresh display to show updated values
+						this.display();
+						new Notice('Token limits reset to defaults');
+					}));
+
+			// Tag Suggestion Token Limits
+			tokenLimitsContentEl.createEl('h4', { text: 'Tag Suggestion' });
+			
+			new Setting(tokenLimitsContentEl)
+				.setName('Thinking Mode Tokens')
+				.setDesc('Token limit for tag suggestions when thinking mode is enabled')
+				.addSlider(slider => slider
+					.setLimits(50, 1000, 50)
+					.setValue(this.plugin.settings.tokenLimits.tagSuggestion.thinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.tagSuggestion.thinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(tokenLimitsContentEl)
+				.setName('Non-Thinking Mode Tokens')
+				.setDesc('Token limit for tag suggestions when thinking mode is disabled')
+				.addSlider(slider => slider
+					.setLimits(25, 500, 25)
+					.setValue(this.plugin.settings.tokenLimits.tagSuggestion.nonThinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.tagSuggestion.nonThinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			// Title Suggestion Token Limits
+			tokenLimitsContentEl.createEl('h4', { text: 'Title Suggestion' });
+			
+			new Setting(tokenLimitsContentEl)
+				.setName('Thinking Mode Tokens')
+				.setDesc('Token limit for title suggestions when thinking mode is enabled')
+				.addSlider(slider => slider
+					.setLimits(50, 300, 25)
+					.setValue(this.plugin.settings.tokenLimits.titleSuggestion.thinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.titleSuggestion.thinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(tokenLimitsContentEl)
+				.setName('Non-Thinking Mode Tokens')
+				.setDesc('Token limit for title suggestions when thinking mode is disabled')
+				.addSlider(slider => slider
+					.setLimits(25, 150, 25)
+					.setValue(this.plugin.settings.tokenLimits.titleSuggestion.nonThinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.titleSuggestion.nonThinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			// Summarization Token Limits
+			tokenLimitsContentEl.createEl('h4', { text: 'Content Summarization' });
+			
+			new Setting(tokenLimitsContentEl)
+				.setName('Thinking Mode Tokens')
+				.setDesc('Token limit for content summarization when thinking mode is enabled')
+				.addSlider(slider => slider
+					.setLimits(100, 800, 50)
+					.setValue(this.plugin.settings.tokenLimits.summarization.thinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.summarization.thinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(tokenLimitsContentEl)
+				.setName('Non-Thinking Mode Tokens')
+				.setDesc('Token limit for content summarization when thinking mode is disabled')
+				.addSlider(slider => slider
+					.setLimits(50, 400, 25)
+					.setValue(this.plugin.settings.tokenLimits.summarization.nonThinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.summarization.nonThinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			// Text Polishing Token Limits
+			tokenLimitsContentEl.createEl('h4', { text: 'Text Polishing' });
+			
+			new Setting(tokenLimitsContentEl)
+				.setName('Thinking Mode Tokens')
+				.setDesc('Token limit for text polishing when thinking mode is enabled')
+				.addSlider(slider => slider
+					.setLimits(200, 2000, 100)
+					.setValue(this.plugin.settings.tokenLimits.polishing.thinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.polishing.thinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(tokenLimitsContentEl)
+				.setName('Non-Thinking Mode Tokens')
+				.setDesc('Token limit for text polishing when thinking mode is disabled')
+				.addSlider(slider => slider
+					.setLimits(100, 1500, 100)
+					.setValue(this.plugin.settings.tokenLimits.polishing.nonThinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.polishing.nonThinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			// Note Template Token Limits
+			tokenLimitsContentEl.createEl('h4', { text: 'Note Template Generation' });
+			
+			new Setting(tokenLimitsContentEl)
+				.setName('Thinking Mode Tokens')
+				.setDesc('Token limit for note template generation when thinking mode is enabled')
+				.addSlider(slider => slider
+					.setLimits(200, 1000, 50)
+					.setValue(this.plugin.settings.tokenLimits.noteTemplate.thinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.noteTemplate.thinking = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(tokenLimitsContentEl)
+				.setName('Non-Thinking Mode Tokens')
+				.setDesc('Token limit for note template generation when thinking mode is disabled')
+				.addSlider(slider => slider
+					.setLimits(100, 800, 50)
+					.setValue(this.plugin.settings.tokenLimits.noteTemplate.nonThinking)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.plugin.settings.tokenLimits.noteTemplate.nonThinking = value;
+						await this.plugin.saveSettings();
+					}));
+		}
 
 		containerEl.createEl('h3', { text: 'General Settings' });
 
