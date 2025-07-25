@@ -1,0 +1,2422 @@
+import { App, Editor, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, ItemView, WorkspaceLeaf, requestUrl, TFile } from 'obsidian';
+import { AIService } from './ai-service';
+
+/**
+ * Enhanced Progress Notice for long-running operations
+ */
+class ProgressNotice {
+	private notice: Notice;
+	private progressEl: HTMLElement;
+	private statusEl: HTMLElement;
+	private messageEl: HTMLElement;
+
+	constructor(message: string, timeout = 0) {
+		this.notice = new Notice('', timeout);
+		this.setupProgressUI(message);
+	}
+
+	private setupProgressUI(initialMessage: string) {
+		// Clear existing content
+		this.notice.noticeEl.empty();
+		
+		// Create main container
+		const container = this.notice.noticeEl.createEl('div', { cls: 'ai-progress-container' });
+		
+		// Create message element
+		this.messageEl = container.createEl('div', { 
+			cls: 'ai-progress-message',
+			text: initialMessage 
+		});
+		
+		// Create status element (for progress updates)
+		this.statusEl = container.createEl('div', { 
+			cls: 'ai-progress-status',
+			text: 'Initializing...'
+		});
+		
+		// Create animated progress bar
+		this.progressEl = container.createEl('div', { cls: 'ai-progress-bar' });
+		const progressInner = this.progressEl.createEl('div', { cls: 'ai-progress-bar-inner' });
+		
+		// Add pulsing animation CSS
+		progressInner.style.animation = 'ai-progress-pulse 1.5s ease-in-out infinite';
+	}
+
+	updateProgress(processed: number, total: number, currentItem: string) {
+		const percent = Math.round((processed / total) * 100);
+		this.statusEl.textContent = `Processing ${processed}/${total} (${percent}%)`;
+		
+		// Update progress bar width
+		const progressInner = this.progressEl.querySelector('.ai-progress-bar-inner') as HTMLElement;
+		if (progressInner) {
+			progressInner.style.width = `${percent}%`;
+			progressInner.style.animation = percent === 100 ? 'none' : 'ai-progress-pulse 1.5s ease-in-out infinite';
+		}
+		
+		// Show current item being processed
+		if (currentItem) {
+			this.messageEl.textContent = `Processing: ${currentItem}`;
+		}
+	}
+
+	updateMessage(message: string) {
+		this.messageEl.textContent = message;
+	}
+
+	updateStatus(status: string) {
+		this.statusEl.textContent = status;
+	}
+
+	hide() {
+		this.notice.hide();
+	}
+}
+
+interface SimilarNote {
+	path: string;
+	name: string;
+	relative_path: string;
+	similarity: number;
+}
+
+interface EmbeddingCacheItem {
+	embedding: number[];
+	mod_time: number;
+	created: string;
+}
+
+interface EmbeddingCache {
+	[key: string]: EmbeddingCacheItem;
+}
+
+interface AIMarkdownAssistantSettings {
+	generationModel: string;
+	embeddingModel: string;
+	ollamaUrl: string;
+	autoUpdateEmbeddings: boolean;
+	maxSimilarNotes: number;
+	availableModels: string[];
+	lastModelRefresh: number;
+	textInputBuffer: string[];
+}
+
+const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
+	generationModel: 'phi4-mini:latest',
+	embeddingModel: 'nomic-embed-text:latest',
+	ollamaUrl: 'http://localhost:11434',
+	autoUpdateEmbeddings: true,
+	maxSimilarNotes: 5,
+	availableModels: [],
+	lastModelRefresh: 0,
+	textInputBuffer: []
+};
+
+const VIEW_TYPE_AI_ASSISTANT = "ai-assistant-sidebar";
+
+export default class AIMarkdownAssistantPlugin extends Plugin {
+	settings: AIMarkdownAssistantSettings;
+	aiService: AIService;
+	static textInputBuffer: string[] = []; // Buffer to store previous text inputs
+
+	async onload() {
+		await this.loadSettings();
+
+		// Initialize AI service
+		console.log('AI Assistant - Initializing AI service with URL:', this.settings.ollamaUrl);
+		this.aiService = new AIService(this.settings.ollamaUrl);
+		console.log('AI Assistant - Setting models after initialization:');
+		console.log('  - Generation model:', this.settings.generationModel);
+		console.log('  - Embedding model:', this.settings.embeddingModel);
+		this.aiService.setGenerationModel(this.settings.generationModel);
+		this.aiService.setEmbeddingModel(this.settings.embeddingModel);
+
+		// Set the vault path for the AI service
+		const vaultPath = (this.app.vault.adapter as any).basePath;
+		this.aiService.setNotesDirectory(vaultPath);
+
+		// Register the AI Assistant view
+		this.registerView(
+			VIEW_TYPE_AI_ASSISTANT,
+			(leaf) => new AIAssistantView(leaf, this)
+		);
+
+		// Add ribbon icon
+		const ribbonIconEl = this.addRibbonIcon('brain', 'AI Markdown Assistant', (evt: MouseEvent) => {
+			this.toggleView();
+		});
+		ribbonIconEl.addClass('ai-assistant-ribbon-class');
+
+		// Add commands
+		this.addCommand({
+			id: 'toggle-ai-assistant',
+			name: 'Toggle AI Assistant Sidebar',
+			callback: () => {
+				this.toggleView();
+			}
+		});
+
+		this.addCommand({
+			id: 'suggest-tags',
+			name: 'Suggest Tags',
+			callback: () => {
+				this.suggestTags();
+			}
+		});
+
+		this.addCommand({
+			id: 'suggest-title',
+			name: 'Suggest Title',
+			callback: () => {
+				this.suggestTitle();
+			}
+		});
+
+		this.addCommand({
+			id: 'summarize-content',
+			name: 'Summarize Content',
+			callback: () => {
+				this.summarizeContent();
+			}
+		});
+
+		this.addCommand({
+			id: 'polish-content',
+			name: 'Polish Content',
+			callback: () => {
+				this.polishContent();
+			}
+		});
+
+		this.addCommand({
+			id: 'find-similar-notes',
+			name: 'Find Similar Notes',
+			callback: async () => {
+				// Use sidebar approach by default
+				const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+				if (leaves.length > 0) {
+					const view = leaves[0].view as AIAssistantView;
+					await this.findSimilarNotesWithSidebar(view);
+				} else {
+					// If sidebar is not open, open it first then use sidebar approach
+					await this.activateView();
+					// Wait a moment for the view to be created
+					setTimeout(async () => {
+						const newLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+						if (newLeaves.length > 0) {
+							const view = newLeaves[0].view as AIAssistantView;
+							await this.findSimilarNotesWithSidebar(view);
+						}
+					}, 100);
+				}
+			}
+		});
+
+		// Command to switch to edit mode for text selection
+		this.addCommand({
+			id: 'switch-to-edit-mode',
+			name: 'Switch to Edit Mode (for text selection)',
+			callback: async () => {
+				const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (activeView) {
+					// Switch to source mode (edit mode)
+					await activeView.setState({ mode: 'source' }, { history: false });
+					new Notice('Switched to edit mode. You can now select text for AI operations.');
+				} else {
+					new Notice('No markdown file is currently active.');
+				}
+			}
+		});
+
+		this.addCommand({
+			id: 'rebuild-embeddings-cache',
+			name: 'Rebuild Embeddings Cache',
+			callback: () => {
+				this.rebuildEmbeddingsCache();
+			}
+		});
+
+		this.addCommand({
+			id: 'refresh-available-models',
+			name: 'Refresh Available Models',
+			callback: () => {
+				this.refreshAvailableModelsCommand();
+			}
+		});
+
+		this.addCommand({
+			id: 'select-generation-model',
+			name: 'Select Generation Model',
+			callback: () => {
+				this.selectGenerationModelCommand();
+			}
+		});
+
+		this.addCommand({
+			id: 'select-embedding-model',
+			name: 'Select Embedding Model',
+			callback: () => {
+				this.selectEmbeddingModelCommand();
+			}
+		});
+
+		// Handle file modifications for auto-embedding updates
+		if (this.settings.autoUpdateEmbeddings) {
+			this.registerEvent(
+				this.app.vault.on('modify', (file) => {
+					if (file instanceof TFile && file.extension === 'md') {
+						this.updateFileEmbedding(file);
+					}
+				})
+			);
+		}
+
+		// Add settings tab
+		this.addSettingTab(new AIMarkdownAssistantSettingTab(this.app, this));
+
+		// Auto-refresh models on startup if none are cached or cache is old
+		setTimeout(async () => {
+			try {
+				const models = await this.getAvailableModels();
+				if (models.length > 0) {
+					console.log(`AI Assistant: Found ${models.length} available models`);
+				}
+			} catch (error) {
+				console.log('AI Assistant: Could not load models on startup:', error);
+			}
+		}, 2000); // Wait 2 seconds for Obsidian to fully load
+	}
+
+	onunload() {
+		this.app.workspace.detachLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+	}
+
+	async loadSettings() {
+		const loadedData = await this.loadData();
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
+		
+		// Load text input buffer from settings
+		AIMarkdownAssistantPlugin.textInputBuffer = this.settings.textInputBuffer || [];
+		
+		// Debug: Log what we loaded from data.json
+		console.log('AI Assistant - Loaded settings from data.json:', loadedData);
+		console.log('AI Assistant - Final merged settings:', this.settings);
+		console.log('AI Assistant - Generation model from settings:', this.settings.generationModel);
+		console.log('AI Assistant - Embedding model from settings:', this.settings.embeddingModel);
+	}
+
+	async saveSettings() {
+		// Update settings with current buffer state
+		this.settings.textInputBuffer = AIMarkdownAssistantPlugin.textInputBuffer;
+		
+		console.log('AI Assistant - Saving settings to data.json:', this.settings);
+		await this.saveData(this.settings);
+		// Update AI service when settings change
+		if (this.aiService) {
+			this.aiService.baseUrl = this.settings.ollamaUrl;
+			console.log('AI Assistant - Setting generation model in AI service to:', this.settings.generationModel);
+			console.log('AI Assistant - Setting embedding model in AI service to:', this.settings.embeddingModel);
+			this.aiService.setGenerationModel(this.settings.generationModel);
+			this.aiService.setEmbeddingModel(this.settings.embeddingModel);
+		}
+		// Update sidebar display when settings change
+		this.updateSidebarModelDisplay();
+	}
+
+	/**
+	 * Refresh available models from Ollama
+	 */
+	async refreshAvailableModels(): Promise<string[]> {
+		try {
+			const models = await this.aiService.getAvailableModels();
+			this.settings.availableModels = models;
+			this.settings.lastModelRefresh = Date.now();
+			await this.saveSettings();
+			return models;
+		} catch (error) {
+			console.error('Error refreshing models:', error);
+			new Notice(`Error refreshing models: ${error}`);
+			return [];
+		}
+	}
+
+	/**
+	 * Get available models with automatic refresh if needed
+	 */
+	async getAvailableModels(forceRefresh: boolean = false): Promise<string[]> {
+		const now = Date.now();
+		const REFRESH_INTERVAL = 5 * 60 * 1000; // 5 minutes
+		
+		// Check if we need to refresh
+		const needsRefresh = forceRefresh || 
+			!this.settings.availableModels.length || 
+			(now - this.settings.lastModelRefresh) > REFRESH_INTERVAL;
+
+		if (needsRefresh) {
+			return await this.refreshAvailableModels();
+		}
+
+		return this.settings.availableModels;
+	}
+
+	/**
+	 * Get current active content from the editor/viewer
+	 */
+	async getCurrentContent(): Promise<{ content: string; editor: Editor | null; file: TFile | null; isSelection: boolean }> {
+		// Additional debugging info
+		const activeLeaf = this.app.workspace.activeLeaf;
+		const activeFile = this.app.workspace.getActiveFile();
+		
+		// Method 1: Try to get active markdown view first (editor is open)
+		try {
+			let activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+			
+			// If no active markdown view (e.g., sidebar is active), find the best markdown view
+			if (!activeView) {
+				// Try activeLeaf first if it's markdown
+				if (activeLeaf?.view?.getViewType() === 'markdown') {
+					activeView = activeLeaf.view as MarkdownView;
+				} else {
+					// Find all markdown views and prefer one with an editor
+					const allMarkdownLeaves = this.app.workspace.getLeavesOfType('markdown');
+					for (const leaf of allMarkdownLeaves) {
+						const view = leaf.view as MarkdownView;
+						if (view?.editor && view.file) {
+							activeView = view;
+							console.log('Debug: Found markdown view with editor:', view.file.name);
+							break;
+						}
+					}
+					
+					// If still no editor-enabled view, take any markdown view
+					if (!activeView && allMarkdownLeaves.length > 0) {
+						activeView = allMarkdownLeaves[0].view as MarkdownView;
+						console.log('Debug: Using first available markdown view:', activeView.file?.name);
+					}
+				}
+			}
+			
+			if (activeView?.editor && activeView.file) {
+				const editor = activeView.editor;
+				
+				// Try multiple ways to get selection
+				let selectedText = editor.getSelection();
+				
+				// Alternative method for getting selection
+				if (!selectedText || selectedText.length === 0) {
+					try {
+						const from = editor.getCursor('from');
+						const to = editor.getCursor('to');
+						
+						if (from.line !== to.line || from.ch !== to.ch) {
+							selectedText = editor.getRange(from, to);
+						}
+					} catch (e) {
+						// Silently handle cursor selection errors
+					}
+				}
+				
+				if (selectedText && selectedText.trim()) {
+					return {
+						content: selectedText.trim(),
+						editor: editor,
+						file: activeView.file,
+						isSelection: true
+					};
+				}
+				
+				const fullContent = editor.getValue();
+				if (fullContent.trim()) {
+					return {
+						content: fullContent.trim(),
+						editor: editor,
+						file: activeView.file,
+						isSelection: false
+					};
+				}
+			} else if (activeView && activeView.file && !activeView.editor) {
+				// Preview mode - try to get content via file reading
+				const content = await this.app.vault.read(activeView.file);
+				if (content.trim()) {
+					return {
+						content: content.trim(),
+						editor: null,
+						file: activeView.file,
+						isSelection: false
+					};
+				}
+			}
+		} catch (error) {
+			console.error('Error getting MarkdownView:', error);
+		}
+
+		// Method 2: Try alternative approach - check all markdown leaves
+		try {
+			const markdownLeaves = this.app.workspace.getLeavesOfType('markdown');
+			
+			for (const leaf of markdownLeaves) {
+				if (leaf.view instanceof MarkdownView && leaf.view.file) {
+					const view = leaf.view;
+					
+					// Check if this is the active leaf
+					if (leaf === this.app.workspace.activeLeaf) {
+						if (view.editor) {
+							const selectedText = view.editor.getSelection();
+							
+							if (selectedText && selectedText.trim()) {
+								return {
+									content: selectedText.trim(),
+									editor: view.editor,
+									file: view.file,
+									isSelection: true
+								};
+							}
+							
+							const fullContent = view.editor.getValue();
+							if (fullContent.trim()) {
+								return {
+									content: fullContent.trim(),
+									editor: view.editor,
+									file: view.file,
+									isSelection: false
+								};
+							}
+						} else {
+							// No editor but we have the file - fall back to file content
+							const content = await this.app.vault.cachedRead(view.file);
+							if (content.trim()) {
+								return {
+									content: content.trim(),
+									editor: null,
+									file: view.file,
+									isSelection: false
+								};
+							}
+						}
+					}
+				}
+			}
+		} catch (error) {
+			console.error('Error in alternative markdown leaf detection:', error);
+		}
+
+		// Method 3: Try to get any active file (reading mode or preview)
+		try {
+			const activeFile = this.app.workspace.getActiveFile();
+			
+			if (activeFile?.extension === 'md') {
+				const content = await this.app.vault.cachedRead(activeFile);
+				
+				if (content.trim()) {
+					return {
+						content: content.trim(),
+						editor: null,
+						file: activeFile,
+						isSelection: false
+					};
+				}
+			}
+		} catch (error) {
+			console.error('Error reading active file:', error);
+		}
+
+		// Method 4: Try workspace active leaf with more thorough checking
+		try {
+			const activeLeaf = this.app.workspace.activeLeaf;
+			
+			if (activeLeaf?.view?.getViewType() === 'markdown') {
+				const view = activeLeaf.view as MarkdownView;
+				
+				// Try multiple ways to get the editor
+				let editor = view.editor;
+				if (!editor && (view as any).sourceMode?.cmEditor) {
+					editor = (view as any).sourceMode.cmEditor;
+				}
+				if (!editor && (view as any).editMode?.editor) {
+					editor = (view as any).editMode.editor;
+				}
+				
+				if (view.file && editor) {
+					const selectedText = editor.getSelection();
+					
+					if (selectedText && selectedText.trim()) {
+						return {
+							content: selectedText.trim(),
+							editor: editor,
+							file: view.file,
+							isSelection: true
+						};
+					}
+					
+					const fullContent = editor.getValue();
+					if (fullContent.trim()) {
+						return {
+							content: fullContent.trim(),
+							editor: editor,
+							file: view.file,
+							isSelection: false
+						};
+					}
+				} else if (view.file) {
+					// Fallback to file content
+					const content = await this.app.vault.cachedRead(view.file);
+					if (content.trim()) {
+						return {
+							content: content.trim(),
+							editor: null,
+							file: view.file,
+							isSelection: false
+						};
+					}
+				}
+			}
+		} catch (error) {
+			console.error('Error getting content from leaf:', error);
+		}
+
+		return {
+			content: '',
+			editor: null,
+			file: null,
+			isSelection: false
+		};
+	}
+
+	/**
+	 * Get content with fallback options
+	 */
+	async getContentWithFallback(action: string): Promise<{ content: string; editor: Editor | null; source: string }> {
+		// 1. Try active editor content first
+		const current = await this.getCurrentContent();
+		
+		if (current.content) {
+			const source = current.isSelection ? 'selection' : 'active_note';
+			
+			// Enhanced mode detection - find the markdown view that has content
+			let targetView: MarkdownView | null = null;
+			let currentMode = 'unknown';
+			let isEditMode = false;
+			
+			// Method 1: Try active view first
+			let activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+			
+			// Method 2: If no active markdown view (e.g., sidebar is active), find the markdown view with our content
+			if (!activeView) {
+				// Find all markdown views and check which one has our content/file
+				const allLeaves = this.app.workspace.getLeavesOfType('markdown');
+				console.log('Debug: No active markdown view, searching among', allLeaves.length, 'markdown leaves');
+				
+				for (const leaf of allLeaves) {
+					const view = leaf.view as MarkdownView;
+					if (view?.file === current.file) {
+						targetView = view;
+						console.log('Debug: Found target view via file match:', view.file?.name);
+						break;
+					}
+				}
+				
+				// If still no match, try the most recently used markdown view
+				if (!targetView && allLeaves.length > 0) {
+					targetView = allLeaves[0].view as MarkdownView;
+					console.log('Debug: Using first available markdown view as fallback:', targetView.file?.name);
+				}
+			} else {
+				targetView = activeView;
+				console.log('Debug: Using active markdown view:', targetView.file?.name);
+			}
+			
+			
+			if (targetView) {
+				const mode = targetView.getMode();
+				console.log('Debug: targetView.getMode() returned:', mode);
+				console.log('Debug: targetView.currentMode:', (targetView as any).currentMode);
+				console.log('Debug: has editor:', !!current.editor);
+				console.log('Debug: targetView.getState():', targetView.getState());
+				
+				// Enhanced mode detection - check multiple indicators
+				const isInSourceMode = mode === 'source' || 
+									  (targetView as any).currentMode === 'source' ||
+									  (targetView.getState() as any)?.mode === 'source';
+				
+				const hasWorkingEditor = current.editor !== null;
+				
+				if (isInSourceMode || (hasWorkingEditor && mode !== 'preview')) {
+					currentMode = 'edit';
+					isEditMode = true;
+				} else {
+					currentMode = 'preview';
+					isEditMode = false;
+				}
+				
+				console.log('Debug: Final determination - isEditMode:', isEditMode, 'currentMode:', currentMode);
+			} else {
+				// No markdown view found at all, use editor presence as fallback
+				currentMode = current.editor ? 'edit' : 'preview';
+				isEditMode = !!current.editor;
+				console.log('Debug: No markdown view found at all, using editor presence fallback - isEditMode:', isEditMode);
+				console.log('Debug: current.editor is:', current.editor);
+				console.log('Debug: activeLeaf info:', this.app.workspace.activeLeaf?.view?.getViewType());
+			}
+			
+			// Only show notices for important information, not routine content usage
+			if (!isEditMode && !current.isSelection) {
+				// In reading/preview mode without selection - this is important to know
+				const message = `Note: In ${currentMode} mode. Text selection only works in edit mode.`;
+				new Notice(message, 3000);
+			}
+			
+			return {
+				content: current.content,
+				editor: current.editor as Editor | null,
+				source: source
+			};
+		}
+
+		// 2. Try clipboard content
+		try {
+			const clipboardText = await navigator.clipboard.readText();
+			if (clipboardText.trim()) {
+				return {
+					content: clipboardText.trim(),
+					editor: null as Editor | null,
+					source: 'clipboard'
+				};
+			}
+		} catch (error) {
+			// Silently handle clipboard access errors (expected in some contexts)
+		}
+
+		// 3. Show input modal as last resort
+		new Notice('No content found in active note or clipboard - showing input dialog');
+		const inputContent = await this.showTextInputModal(`Enter text for ${action}`);
+		if (inputContent.trim()) {
+			return {
+				content: inputContent.trim(),
+				editor: null as Editor | null,
+				source: 'manual_input'
+			};
+		}
+
+		return {
+			content: '',
+			editor: null as Editor | null,
+			source: 'none'
+		};
+	}
+
+	async toggleView() {
+		const { workspace } = this.app;
+		const leaves = workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+
+		if (leaves.length > 0) {
+			// AI Assistant view exists
+			const leaf = leaves[0];
+			const rightSplit = workspace.rightSplit;
+			
+			// Check if the right sidebar is collapsed
+			if (rightSplit && rightSplit.collapsed) {
+				// Sidebar is collapsed, expand it to show our view
+				workspace.revealLeaf(leaf);
+			} else {
+				// Sidebar is open and our view exists, so close it
+				// This provides consistent toggle behavior regardless of which tab is active
+				leaf.detach();
+			}
+		} else {
+			// AI Assistant view doesn't exist, create and activate it
+			await this.activateView();
+		}
+	}
+
+	async activateView() {
+		const { workspace } = this.app;
+
+		let leaf: WorkspaceLeaf | null = null;
+		const leaves = workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+
+		if (leaves.length > 0) {
+			// A leaf with our view already exists, use that
+			leaf = leaves[0];
+		} else {
+			// Our view could not be found in the workspace, create a new leaf
+			leaf = workspace.getRightLeaf(false);
+			await leaf?.setViewState({ type: VIEW_TYPE_AI_ASSISTANT, active: true });
+		}
+
+		// "Reveal" the leaf in case it is in a collapsed sidebar
+		if (leaf) {
+			workspace.revealLeaf(leaf);
+		}
+	}
+
+	async suggestTags(editor?: Editor) {
+		// Show initial notice immediately before any operations
+		const loadingNotice = new Notice(`🏷️ Analyzing content and generating tags using AI...`, 0);
+		
+		try {
+			const contentData = await this.getContentWithFallback('suggest tags');
+			
+			if (!contentData.content) {
+				loadingNotice.hide();
+				new Notice('No content available for tag suggestions');
+				return;
+			}
+
+			try {
+				console.log(`Current AI service model: ${this.aiService.model}`);
+				console.log(`Content preview: ${contentData.content.substring(0, 100)}...`);
+				
+				const tags = await this.aiService.suggestTags(contentData.content);
+				
+				// Hide loading notice
+				loadingNotice.hide();
+				
+				console.log(`Generated tags:`, tags);
+				if (tags.length > 0) {
+					new Notice('✅ Tags generated successfully!');
+					new SuggestionModal(this.app, 'Suggested Tags', tags.join(', '), 'tags', contentData.editor || editor).open();
+				} else {
+					new Notice('❌ No tags suggested');
+				}
+			} catch (error) {
+				console.error('Error generating tags:', error);
+				new Notice(`❌ Failed to generate tags: ${error}`);
+			}
+		} catch (error) {
+			loadingNotice.hide();
+			console.error('Error in suggestTags method:', error);
+			new Notice(`❌ Error in suggest tags: ${error}`);
+		}
+	}
+
+	async suggestTitle(editor?: Editor) {
+		// Show progress notice immediately before any operations
+		const loadingNotice = new Notice(`💡 Analyzing content and generating title using AI...`, 0);
+		
+		const contentData = await this.getContentWithFallback('suggest title');
+		if (!contentData.content) {
+			loadingNotice.hide();
+			new Notice('No content available for title suggestions');
+			return;
+		}
+
+		try {
+			const title = await this.aiService.suggestTitle(contentData.content);
+			
+			// Hide loading notice
+			loadingNotice.hide();
+			
+			if (title) {
+				new Notice('✅ Title generated successfully!');
+				new SuggestionModal(this.app, 'Suggested Title', title, 'title', contentData.editor || editor).open();
+			} else {
+				new Notice('❌ No title suggested');
+			}
+		} catch (error) {
+			loadingNotice.hide();
+			new Notice(`❌ Error suggesting title: ${error}`);
+		}
+	}
+
+	async summarizeContent(editor?: Editor) {
+		// Show progress notice immediately before any operations
+		const loadingNotice = new Notice(`📋 Analyzing content and generating summary using AI...`, 0);
+		
+		const contentData = await this.getContentWithFallback('summarize content');
+		if (!contentData.content) {
+			loadingNotice.hide();
+			new Notice('No content available for summarization');
+			return;
+		}
+
+		try {
+			const summary = await this.aiService.summarizeContent(contentData.content);
+			
+			// Hide loading notice
+			loadingNotice.hide();
+			
+			if (summary) {
+				new Notice('✅ Summary generated successfully!');
+				new SuggestionModal(this.app, 'Content Summary', summary, 'summary', contentData.editor || editor).open();
+			} else {
+				new Notice('❌ No summary generated');
+			}
+		} catch (error) {
+			loadingNotice.hide();
+			new Notice(`❌ Error summarizing content: ${error}`);
+		}
+	}
+
+	async polishContent(editor?: Editor) {
+		// Show progress notice immediately before any operations
+		const loadingNotice = new Notice(`✨ Polishing content using AI...`, 0);
+		
+		const contentData = await this.getContentWithFallback('polish content');
+		if (!contentData.content) {
+			loadingNotice.hide();
+			new Notice('No content available for polishing');
+			return;
+		}
+
+		try {
+			const polished = await this.aiService.polishContent(contentData.content);
+			
+			// Hide loading notice
+			loadingNotice.hide();
+			
+			if (polished && polished !== contentData.content) {
+				new Notice('✅ Content polished successfully!');
+				new SuggestionModal(this.app, 'Polished Content', polished, 'polish', contentData.editor || editor).open();
+			} else {
+				new Notice('❌ No improvements suggested');
+			}
+		} catch (error) {
+			loadingNotice.hide();
+			new Notice(`❌ Error polishing content: ${error}`);
+		}
+	}
+
+	async findSimilarNotesWithSidebar(sidebarView: AIAssistantView) {
+		// Show progress notice immediately before any operations
+		const loadingNotice = new Notice(`🔍 Searching for similar notes using AI embeddings...`, 0);
+		
+		try {
+			const contentData = await this.getContentWithFallback('find similar notes');
+			if (!contentData.content) {
+				loadingNotice.hide();
+				new Notice('No content available for similarity search');
+				return;
+			}
+			
+			const vaultPath = (this.app.vault.adapter as any).basePath;
+			const activeFile = this.app.workspace.getActiveFile();
+			// Convert relative path to absolute path to match the file paths in findSimilarNotes
+			const currentFilePath = activeFile ? `${vaultPath}/${activeFile.path}` : null;
+			
+			const similarNotes = await this.aiService.findSimilarNotes(
+				contentData.content,
+				currentFilePath,
+				vaultPath,
+				this.settings.maxSimilarNotes
+			);
+			
+			// Hide loading notice
+			loadingNotice.hide();
+			
+			// Display results in sidebar instead of modal
+			sidebarView.displaySimilarNotesResults(similarNotes);
+			
+			if (similarNotes.length > 0) {
+				new Notice(`✅ Found ${similarNotes.length} similar notes! Check the sidebar results.`);
+			} else {
+				new Notice('❌ No similar notes found');
+			}
+		} catch (error) {
+			loadingNotice.hide();
+			new Notice(`Error finding similar notes: ${error}`);
+		}
+	}
+
+	async rebuildEmbeddingsCache() {
+		try {
+			// Show enhanced progress notice
+			const progressNotice = new ProgressNotice('🔄 Starting embeddings cache rebuild...', 0);
+			
+			const vaultPath = (this.app.vault.adapter as any).basePath;
+			
+			// Update the AI service to support progress callbacks
+			const success = await this.aiService.rebuildEmbeddingsCache(vaultPath, (processed: number, total: number, currentFile: string) => {
+				// Update the progress notice
+				progressNotice.updateProgress(processed, total, currentFile);
+			});
+			
+			// Hide progress notice
+			progressNotice.hide();
+			
+			if (success) {
+				new Notice('✅ Embeddings cache rebuilt successfully!', 5000);
+			} else {
+				new Notice('⚠️ Cache rebuild completed with some errors. Check console for details.', 8000);
+			}
+		} catch (error) {
+			new Notice(`❌ Error rebuilding cache: ${error}`, 8000);
+		}
+	}
+
+	async updateFileEmbedding(file: TFile) {
+		if (!this.settings.autoUpdateEmbeddings) return;
+		
+		try {
+			const content = await this.app.vault.read(file);
+			const vaultPath = (this.app.vault.adapter as any).basePath;
+			const fullPath = `${vaultPath}/${file.path}`;
+			await this.aiService.updateFileEmbedding(fullPath, content);
+		} catch (error) {
+			console.error('Error updating file embedding:', error);
+		}
+	}
+
+	async refreshAvailableModelsCommand() {
+		await this.refreshModelsWithFeedback();
+	}
+
+	/**
+	 * Shared method for refreshing models with consistent feedback and UI updates
+	 */
+	async refreshModelsWithFeedback(): Promise<void> {
+		try {
+			new Notice('Refreshing available models...');
+			const models = await this.refreshAvailableModels();
+			if (models.length > 0) {
+				new Notice(`Found ${models.length} available models`);
+			} else {
+				new Notice('No models found. Check Ollama connection.');
+			}
+			// Update any open sidebar
+			this.updateSidebarModelDisplay();
+		} catch (error) {
+			new Notice(`Error refreshing models: ${error}`);
+		}
+	}
+
+	/**
+	 * Shared method for testing connection with consistent feedback
+	 */
+	async testConnectionWithFeedback(showNotice: boolean = true): Promise<boolean> {
+		const isAvailable = await this.aiService.isOllamaAvailable();
+		if (showNotice) {
+			new Notice(isAvailable ? 'Successfully connected to Ollama!' : 'Could not connect to Ollama. Check URL and server status.');
+		}
+		return isAvailable;
+	}
+
+	async selectGenerationModelCommand() {
+		try {
+			const models = await this.getAvailableModels();
+			if (models.length === 0) {
+				new Notice('No models available. Refresh models first or check Ollama connection.');
+				return;
+			}
+			
+			new ModelSelectionModal(
+				this.app, 
+				models, 
+				this.settings.generationModel,
+				'Select Generation Model',
+				'Choose a model for text generation tasks (tags, titles, summaries, etc.)',
+				async (selectedModel: string) => {
+					this.settings.generationModel = selectedModel;
+					await this.saveSettings();
+					// Update the AI service to use the new model
+					this.aiService.setGenerationModel(selectedModel);
+					new Notice(`Generation model set to: ${selectedModel}`);
+					// Update sidebar if it's open
+					this.updateSidebarModelDisplay();
+				}
+			).open();
+		} catch (error) {
+			new Notice(`Error selecting generation model: ${error}`);
+		}
+	}
+
+	async selectEmbeddingModelCommand() {
+		try {
+			const models = await this.aiService.getAvailableEmbeddingModels();
+			if (models.length === 0) {
+				new Notice('No embedding models available. Refresh models first or check Ollama connection.');
+				return;
+			}
+			
+			new ModelSelectionModal(
+				this.app, 
+				models, 
+				this.settings.embeddingModel,
+				'Select Embedding Model',
+				'Choose a model for creating embeddings (finding similar notes)',
+				async (selectedModel: string) => {
+					this.settings.embeddingModel = selectedModel;
+					await this.saveSettings();
+					// Update the AI service to use the new model
+					this.aiService.setEmbeddingModel(selectedModel);
+					new Notice(`Embedding model set to: ${selectedModel}. Note: This will require rebuilding the embeddings cache.`);
+					// Update sidebar if it's open
+					this.updateSidebarModelDisplay();
+				}
+			).open();
+		} catch (error) {
+			new Notice(`Error selecting embedding model: ${error}`);
+		}
+	}
+
+	/**
+	 * Update sidebar model display if the AI assistant view is open
+	 */
+	updateSidebarModelDisplay() {
+		const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+		if (leaves.length > 0) {
+			const view = leaves[0].view as AIAssistantView;
+			if (view && view.updateModelLabels) {
+				view.updateModelLabels();
+			}
+		}
+	}
+
+	async showTextInputModal(title: string): Promise<string> {
+		return new Promise((resolve) => {
+			new TextInputModal(this.app, title, (result) => {
+				resolve(result);
+			}, this).open();
+		});
+	}
+
+	/**
+	 * Save the text input buffer to settings
+	 */
+	async saveTextInputBuffer() {
+		this.settings.textInputBuffer = AIMarkdownAssistantPlugin.textInputBuffer;
+		await this.saveData(this.settings);
+	}
+
+	// Handle cases where no editor is active
+	async handleNoActiveEditor(action: string) {
+		// Try to get content from clipboard first
+		const clipboardText = await navigator.clipboard.readText().catch(() => '');
+		
+		let content = '';
+		
+		if (clipboardText.trim()) {
+			content = clipboardText;
+		} else {
+			// Show input modal if no clipboard content
+			content = await this.showTextInputModal(`Enter text for ${action}`);
+			if (!content.trim()) {
+				new Notice(`No content provided for ${action}`);
+				return;
+			}
+		}
+		
+		// Process the content
+		if (content.trim()) {
+			
+			switch (action) {
+				case 'suggest tags':
+					try {
+						new Notice('Generating tags from clipboard...');
+						const tags = await this.aiService.suggestTags(content);
+						if (tags.length > 0) {
+							new SuggestionModal(this.app, 'Suggested Tags', tags.join(', '), 'tags-clipboard', null).open();
+						} else {
+							new Notice('No tags suggested');
+						}
+					} catch (error) {
+						new Notice(`Error suggesting tags: ${error}`);
+					}
+					break;
+					
+				case 'suggest title':
+					try {
+						new Notice('Generating title from clipboard...');
+						const title = await this.aiService.suggestTitle(content);
+						if (title) {
+							new SuggestionModal(this.app, 'Suggested Title', title, 'title-clipboard', null).open();
+						} else {
+							new Notice('No title suggested');
+						}
+					} catch (error) {
+						new Notice(`Error suggesting title: ${error}`);
+					}
+					break;
+					
+				case 'summarize':
+					try {
+						new Notice('Generating summary from clipboard...');
+						const summary = await this.aiService.summarizeContent(content);
+						if (summary) {
+							new SuggestionModal(this.app, 'Content Summary', summary, 'summary-clipboard', null).open();
+						} else {
+							new Notice('No summary generated');
+						}
+					} catch (error) {
+						new Notice(`Error summarizing content: ${error}`);
+					}
+					break;
+					
+				case 'polish':
+					try {
+						new Notice('Polishing content from clipboard...');
+						const polished = await this.aiService.polishContent(content);
+						if (polished && polished !== content) {
+							new SuggestionModal(this.app, 'Polished Content', polished, 'polish-clipboard', null).open();
+						} else {
+							new Notice('No improvements suggested');
+						}
+					} catch (error) {
+						new Notice(`Error polishing content: ${error}`);
+					}
+					break;
+
+				case 'find similar notes':
+					try {
+						// Get or create sidebar view
+						const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+						let sidebarView: AIAssistantView;
+						
+						if (leaves.length > 0) {
+							sidebarView = leaves[0].view as AIAssistantView;
+						} else {
+							// Activate the sidebar first
+							await this.activateView();
+							const newLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+							if (newLeaves.length > 0) {
+								sidebarView = newLeaves[0].view as AIAssistantView;
+							} else {
+								new Notice('Could not open AI sidebar');
+								return;
+							}
+						}
+						
+						new Notice('Finding similar notes...');
+						const vaultPath = (this.app.vault.adapter as any).basePath;
+						const similarNotes = await this.aiService.findSimilarNotes(
+							content,
+							null,
+							vaultPath,
+							this.settings.maxSimilarNotes
+						);
+						
+						// Display results in sidebar
+						sidebarView.displaySimilarNotesResults(similarNotes);
+						
+						if (similarNotes.length > 0) {
+							new Notice(`✅ Found ${similarNotes.length} similar notes! Check the sidebar results.`);
+						} else {
+							new Notice('❌ No similar notes found');
+						}
+					} catch (error) {
+						new Notice(`Error finding similar notes: ${error}`);
+					}
+					break;
+			}
+		} else {
+			new Notice(`No active editor and no content in clipboard for ${action}`);
+		}
+	}
+}
+
+// AI Assistant Sidebar View
+class AIAssistantView extends ItemView {
+	plugin: AIMarkdownAssistantPlugin;
+	currentModelsEl: HTMLElement | null = null;
+	similarNotesContainer: HTMLElement | null = null;
+	noResultsEl: HTMLElement | null = null;
+	sectionStates: Record<string, boolean> = {
+		analysis: true,
+		discovery: true,
+		results: true,
+		input: true,
+		cache: false,
+		model: false,
+		status: false
+	};
+
+	constructor(leaf: WorkspaceLeaf, plugin: AIMarkdownAssistantPlugin) {
+		super(leaf);
+		this.plugin = plugin;
+	}
+
+	createCollapsibleSection(container: HTMLElement, title: string, sectionKey: string) {
+		const section = container.createEl("div", { cls: "ai-section" });
+		const header = section.createEl("div", { cls: "ai-section-header" });
+		header.createEl("h4", { text: title });
+		
+		const isExpanded = this.sectionStates[sectionKey];
+		const toggle = header.createEl("span", { 
+			cls: "ai-toggle", 
+			text: isExpanded ? "−" : "+" 
+		});
+		
+		const content = section.createEl("div", { cls: "ai-section-content" });
+		content.style.display = isExpanded ? "block" : "none";
+		
+		// Make the entire header clickable for toggling
+		const toggleFunction = () => {
+			const isCollapsed = content.style.display === "none";
+			content.style.display = isCollapsed ? "block" : "none";
+			toggle.textContent = isCollapsed ? "−" : "+";
+			this.sectionStates[sectionKey] = isCollapsed;
+		};
+		
+		// Add click event to the entire header
+		header.addEventListener("click", toggleFunction);
+		// Add cursor pointer to indicate the header is clickable
+		header.style.cursor = "pointer";
+		
+		return { section, content };
+	}
+
+	getViewType() {
+		return VIEW_TYPE_AI_ASSISTANT;
+	}
+
+	getDisplayText() {
+		return "AI Assistant";
+	}
+
+	getIcon() {
+		return "brain";
+	}
+
+	async onOpen() {
+		const container = this.containerEl.children[1] as HTMLElement;
+		container.empty();
+		container.createEl("h3", { text: "AI Markdown Assistant" });
+
+		// Content Analysis section
+		const analysisSection = this.createCollapsibleSection(container, "🎯 Content Analysis", "analysis");
+		const analysisContent = analysisSection.content;
+
+		// Add info about how to use
+		const infoEl = analysisContent.createEl("p", { 
+			cls: "ai-info",
+			text: "💡 These features work with your active note, selected text, clipboard content, or manual input."
+		});
+		infoEl.style.fontSize = "12px";
+		infoEl.style.color = "var(--text-muted)";
+		infoEl.style.marginBottom = "10px";
+
+		const suggestTagsBtn = analysisContent.createEl("button", { text: "Suggest Tags", cls: "ai-button" });
+		
+		// Prevent default behavior that clears selection
+		suggestTagsBtn.addEventListener("mousedown", (e) => {
+			e.preventDefault();
+		});
+		
+		suggestTagsBtn.addEventListener("click", async (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			
+			// Show loading state
+			const originalText = suggestTagsBtn.textContent;
+			suggestTagsBtn.textContent = "🏷️ Generating...";
+			suggestTagsBtn.disabled = true;
+			
+			try {
+				// Use the same robust content capture method as the command palette
+				await this.plugin.suggestTags();
+			} finally {
+				// Restore button state
+				suggestTagsBtn.textContent = originalText;
+				suggestTagsBtn.disabled = false;
+			}
+		});
+
+		const suggestTitleBtn = analysisContent.createEl("button", { text: "Suggest Title", cls: "ai-button" });
+		
+		// Prevent default behavior that clears selection
+		suggestTitleBtn.addEventListener("mousedown", (e: Event) => {
+			e.preventDefault();
+		});
+		
+		suggestTitleBtn.addEventListener("click", async (e: Event) => {
+			e.preventDefault();
+			e.stopPropagation();
+			
+			// Show loading state
+			const originalText = suggestTitleBtn.textContent;
+			suggestTitleBtn.textContent = "💡 Generating...";
+			suggestTitleBtn.disabled = true;
+			
+			try {
+				// Use the same robust content capture method as the command palette
+				await this.plugin.suggestTitle();
+			} finally {
+				// Restore button state
+				suggestTitleBtn.textContent = originalText;
+				suggestTitleBtn.disabled = false;
+			}
+		});
+
+		const summarizeBtn = analysisContent.createEl("button", { text: "Summarize Content", cls: "ai-button" });
+		
+		// Prevent default behavior that clears selection
+		summarizeBtn.addEventListener("mousedown", (e: Event) => {
+			e.preventDefault();
+		});
+		
+		summarizeBtn.addEventListener("click", async (e: Event) => {
+			e.preventDefault();
+			e.stopPropagation();
+			
+			// Show loading state
+			const originalText = summarizeBtn.textContent;
+			summarizeBtn.textContent = "📋 Summarizing...";
+			summarizeBtn.disabled = true;
+			
+			try {
+				// Use the same robust content capture method as the command palette
+				await this.plugin.summarizeContent();
+			} finally {
+				// Restore button state
+				summarizeBtn.textContent = originalText;
+				summarizeBtn.disabled = false;
+			}
+		});
+
+		const polishBtn = analysisContent.createEl("button", { text: "Polish Content", cls: "ai-button" });
+		
+		// Prevent default behavior that clears selection
+		polishBtn.addEventListener("mousedown", (e: Event) => {
+			e.preventDefault();
+		});
+		
+		polishBtn.addEventListener("click", async (e: Event) => {
+			e.preventDefault();
+			e.stopPropagation();
+			
+			// Show loading state
+			const originalText = polishBtn.textContent;
+			polishBtn.textContent = "✨ Polishing...";
+			polishBtn.disabled = true;
+			
+			try {
+				// Use the same robust content capture method as the command palette
+				await this.plugin.polishContent();
+			} finally {
+				// Restore button state
+				polishBtn.textContent = originalText;
+				polishBtn.disabled = false;
+			}
+		});
+
+		// Smart Discovery section
+		const discoverySection = this.createCollapsibleSection(container, "🔍 Smart Discovery", "discovery");
+		const discoveryContent = discoverySection.content;
+
+		const similarNotesBtn = discoveryContent.createEl("button", { text: "Find Similar Notes", cls: "ai-button" });
+		
+		// Prevent default behavior that clears selection
+		similarNotesBtn.addEventListener("mousedown", (e: Event) => {
+			e.preventDefault();
+		});
+		
+		similarNotesBtn.addEventListener("click", async (e: Event) => {
+			e.preventDefault();
+			e.stopPropagation();
+			
+			// Show loading state
+			const originalText = similarNotesBtn.textContent;
+			similarNotesBtn.textContent = "🔍 Searching...";
+			similarNotesBtn.disabled = true;
+			
+			try {
+				// Always use the sidebar approach for buffered results
+				await this.plugin.findSimilarNotesWithSidebar(this);
+			} finally {
+				// Restore button state
+				similarNotesBtn.textContent = originalText;
+				similarNotesBtn.disabled = false;
+			}
+		});
+
+
+
+		// Similar Notes Results - integrated directly into Smart Discovery section
+		// Store reference to results container for updates (use discoveryContent directly)
+		this.similarNotesContainer = discoveryContent;
+		
+		// Add initial info text when no results (will be replaced when results are found)
+		this.noResultsEl = discoveryContent.createEl("p", { 
+			cls: "ai-info",
+			text: "",
+			attr: { style: "margin-top: 10px;" }
+		});
+
+		// Text Input section for manual content entry
+		const inputSection = this.createCollapsibleSection(container, "✏️ Text Input", "input");
+		const inputContent = inputSection.content;
+		
+		const inputBtn = inputContent.createEl("button", { text: "Enter Text for Analysis", cls: "ai-button" });
+		inputBtn.addEventListener("click", async () => {
+			const content = await this.plugin.showTextInputModal("Enter text for AI analysis");
+			if (content.trim()) {
+				// Show options for what to do with the entered text
+				new TextAnalysisModal(this.app, content, this.plugin).open();
+			}
+		});
+
+		// Cache Management section
+		const cacheSection = this.createCollapsibleSection(container, "⚙️ Cache Management", "cache");
+		const cacheContent = cacheSection.content;
+
+		const rebuildCacheBtn = cacheContent.createEl("button", { text: "Rebuild Embeddings Cache", cls: "ai-button" });
+		rebuildCacheBtn.addEventListener("click", async () => {
+			// Show loading state
+			const originalText = rebuildCacheBtn.textContent;
+			rebuildCacheBtn.textContent = "🔄 Rebuilding...";
+			rebuildCacheBtn.disabled = true;
+			
+			try {
+				await this.plugin.rebuildEmbeddingsCache();
+			} finally {
+				// Restore button state
+				rebuildCacheBtn.textContent = originalText;
+				rebuildCacheBtn.disabled = false;
+			}
+		});
+
+		// Model Management section
+		const modelSection = this.createCollapsibleSection(container, "🤖 Model Management", "model");
+		const modelContent = modelSection.content;
+
+		// Current models display
+		const currentModelsEl = modelContent.createEl("div", { cls: "current-models" });
+		this.currentModelsEl = currentModelsEl; // Store reference for updates
+		
+		this.updateModelLabels();
+
+		const refreshModelsBtn = modelContent.createEl("button", { text: "Refresh Models", cls: "ai-button" });
+		refreshModelsBtn.addEventListener("click", async () => {
+			refreshModelsBtn.textContent = "Refreshing...";
+			refreshModelsBtn.disabled = true;
+			try {
+				await this.plugin.refreshModelsWithFeedback();
+				// Update the local model display
+				this.updateModelLabels();
+			} catch (error) {
+				new Notice(`Error refreshing models: ${error}`);
+			} finally {
+				refreshModelsBtn.textContent = "Refresh Models";
+				refreshModelsBtn.disabled = false;
+			}
+		});
+
+		const selectGenModelBtn = modelContent.createEl("button", { text: "Select Generation Model", cls: "ai-button" });
+		selectGenModelBtn.addEventListener("click", () => {
+			this.plugin.selectGenerationModelCommand();
+		});
+
+		const selectEmbModelBtn = modelContent.createEl("button", { text: "Select Embedding Model", cls: "ai-button" });
+		selectEmbModelBtn.addEventListener("click", () => {
+			this.plugin.selectEmbeddingModelCommand();
+		});
+
+		// Connection Status
+		const statusSection = this.createCollapsibleSection(container, "📡 Connection Status", "status");
+		const statusContent = statusSection.content;
+
+		const testConnectionBtn = statusContent.createEl("button", { text: "Test Ollama Connection", cls: "ai-button" });
+		const statusEl = statusContent.createEl("div", { cls: "connection-status" });
+
+		testConnectionBtn.addEventListener("click", async () => {
+			// Show immediate feedback and update status element
+			const isAvailable = await this.plugin.testConnectionWithFeedback(true); // Show notice for immediate feedback
+			statusEl.setText(isAvailable ? "✅ Ollama is available" : "❌ Ollama is not available");
+			statusEl.className = isAvailable ? "status-success" : "status-error";
+		});
+
+		// Initial connection test
+		setTimeout(async () => {
+			const isAvailable = await this.plugin.testConnectionWithFeedback(false);
+			statusEl.setText(isAvailable ? "✅ Connected to Ollama" : "❌ Cannot connect to Ollama");
+			statusEl.className = isAvailable ? "status-success" : "status-error";
+		}, 1000);
+	}
+
+	refreshDisplay() {
+		// Re-render the sidebar content to update model labels
+		this.onOpen();
+	}
+
+	updateModelDisplay() {
+		// Update just the model labels efficiently
+		this.updateModelLabels();
+	}
+
+	updateModelLabels() {
+		if (!this.currentModelsEl) return;
+		
+		// Clear existing content
+		this.currentModelsEl.empty();
+		
+		// Recreate the model info lines
+		const genModelEl = this.currentModelsEl.createEl("div", { cls: "model-info-line" });
+		genModelEl.createEl("span", { text: "Generation: ", cls: "model-label" });
+		genModelEl.createEl("span", { text: this.plugin.settings.generationModel, cls: "model-name" });
+
+		const embModelEl = this.currentModelsEl.createEl("div", { cls: "model-info-line" });
+		embModelEl.createEl("span", { text: "Embedding: ", cls: "model-label" });
+		embModelEl.createEl("span", { text: this.plugin.settings.embeddingModel, cls: "model-name" });
+
+		// Show model count if available
+		if (this.plugin.settings.availableModels.length > 0) {
+			const modelCountEl = this.currentModelsEl.createEl("div", { cls: "model-info-line" });
+			modelCountEl.createEl("span", { text: "Available: ", cls: "model-label" });
+			modelCountEl.createEl("span", { 
+				text: `${this.plugin.settings.availableModels.length} models`, 
+				cls: "model-name" 
+			});
+		}
+	}
+
+	// Method to display similar notes results in the sidebar
+	displaySimilarNotesResults(similarNotes: SimilarNote[]) {
+		if (!this.similarNotesContainer) return;
+
+		// Remove any existing results elements, but keep the buttons
+		const existingResults = this.similarNotesContainer.querySelectorAll('.results-header, .similar-notes-results-container, .ai-info[style*="margin-top"]');
+		existingResults.forEach(el => el.remove());
+
+		if (similarNotes.length > 0) {
+			// Add header with timestamp and controls
+			const headerEl = this.similarNotesContainer.createEl("div", { 
+				cls: "results-header",
+				attr: { style: "margin-top: 15px;" }
+			});
+			const timestamp = new Date().toLocaleTimeString();
+			headerEl.createEl("p", { 
+				cls: "ai-info",
+				text: `Found ${similarNotes.length} similar notes (${timestamp}):`
+			});
+
+			// Add a clear results button at the top
+			const clearBtn = headerEl.createEl("button", { 
+				text: "Clear Results", 
+				cls: "ai-button ai-button-small",
+				attr: { style: "margin-left: 10px; padding: 2px 8px; font-size: 11px;" }
+			});
+			clearBtn.addEventListener("click", () => {
+				this.clearSimilarNotesResults();
+			});
+
+			// Create results container WITHOUT scrollbars - let it expand naturally
+			const resultsContainer = this.similarNotesContainer.createEl("div", { 
+				cls: "similar-notes-results-container",
+				attr: { 
+					style: "border: 1px solid var(--background-modifier-border); border-radius: 4px; margin-top: 5px;" 
+				}
+			});
+
+			// Add each similar note as a clickable item
+			similarNotes.forEach((note, index) => {
+				const noteEl = resultsContainer.createEl("div", { 
+					cls: "similar-note-item",
+					attr: { style: "padding: 8px; border-bottom: 1px solid var(--background-modifier-border); cursor: pointer; transition: background-color 0.2s;" }
+				});
+				
+				// Add hover effect
+				noteEl.addEventListener("mouseenter", () => {
+					noteEl.style.backgroundColor = "var(--background-modifier-hover)";
+				});
+				noteEl.addEventListener("mouseleave", () => {
+					noteEl.style.backgroundColor = "";
+				});
+				
+				const similarity = Math.round(note.similarity * 100);
+				
+				// Create a more structured layout
+				const titleEl = noteEl.createEl("div", { 
+					cls: "note-name", 
+					text: note.name,
+					attr: { style: "font-weight: 500; margin-bottom: 2px;" }
+				});
+				
+				const pathEl = noteEl.createEl("div", { 
+					cls: "note-path", 
+					text: note.relative_path,
+					attr: { style: "font-size: 11px; color: var(--text-muted); margin-bottom: 2px;" }
+				});
+				
+				const similarityEl = noteEl.createEl("div", { 
+					cls: "note-similarity", 
+					text: `${similarity}% similar`,
+					attr: { style: "font-size: 11px; color: var(--text-accent); font-weight: 500;" }
+				});
+
+				noteEl.addEventListener("click", async () => {
+					// Visual feedback for the clicked item
+					noteEl.style.backgroundColor = "var(--interactive-accent)";
+					noteEl.style.color = "var(--text-on-accent)";
+					
+					try {
+						// Normalize path separators for Obsidian (always use forward slashes)
+						const normalizedPath = note.relative_path.replace(/\\/g, '/');
+						
+						// Open the note without closing the sidebar - results remain buffered!
+						const file = this.app.vault.getAbstractFileByPath(normalizedPath);
+						
+						if (file && file instanceof TFile) {
+							// Use openFile method which is reliable for subdirectories
+							await this.app.workspace.getLeaf().openFile(file);
+							
+							// Show a brief success notice
+							new Notice(`📄 Opened: ${note.name}`, 2000);
+							
+							// Reset the visual feedback after a short delay
+							setTimeout(() => {
+								noteEl.style.backgroundColor = "";
+								noteEl.style.color = "";
+							}, 500);
+						} else {
+							throw new Error(`File not found: ${note.relative_path}`);
+						}
+					} catch (error) {
+						// Reset visual feedback immediately on error
+						noteEl.style.backgroundColor = "";
+						noteEl.style.color = "";
+						console.error('Error opening similar note:', error);
+						new Notice(`❌ Could not open file: ${note.name}`);
+					}
+				});
+				
+				// Remove bottom border from last item
+				if (index === similarNotes.length - 1) {
+					noteEl.style.borderBottom = "none";
+				}
+			});
+
+			// Add usage tip
+			const tipEl = this.similarNotesContainer.createEl("p", { 
+				cls: "ai-info",
+				text: "💡 Tip: Results stay visible when you click on notes - no need to search again!",
+				attr: { style: "font-size: 11px; margin-top: 5px; color: var(--text-muted); font-style: italic;" }
+			});
+
+		} else {
+			// Show no results message
+			this.similarNotesContainer.createEl("p", { 
+				cls: "ai-info",
+				text: "No similar notes found. Try with different content or check if there are other markdown files in the folder.",
+				attr: { style: "margin-top: 15px;" }
+			});
+		}
+	}
+
+	// Method to clear similar notes results
+	clearSimilarNotesResults() {
+		if (!this.similarNotesContainer) return;
+
+		// Only remove the results elements, not the buttons!
+		const existingResults = this.similarNotesContainer.querySelectorAll('.results-header, .similar-notes-results-container, .ai-info[style*="margin-top"]');
+		existingResults.forEach(el => el.remove());
+
+		// Add back the cleared message
+		this.similarNotesContainer.createEl("p", { 
+			cls: "ai-info",
+			text: "Results cleared. Use 'Find Similar Notes' to search again.",
+			attr: { style: "margin-top: 10px;" }
+		});
+	}
+
+	async onClose() {
+		// Nothing to clean up.
+	}
+}
+
+// Modal for showing suggestions
+class SuggestionModal extends Modal {
+	suggestion: string;
+	title: string;
+	type: string;
+	editor: Editor | null;
+
+	constructor(app: App, title: string, suggestion: string, type: string, editor: Editor | null) {
+		super(app);
+		this.title = title;
+		this.suggestion = suggestion;
+		this.type = type;
+		this.editor = editor;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: this.title });
+
+		const suggestionEl = contentEl.createEl("div", { cls: "ai-suggestion" });
+		suggestionEl.createEl("pre", { text: this.suggestion });
+
+		const buttonContainer = contentEl.createEl("div", { cls: "ai-modal-buttons" });
+
+		const copyBtn = buttonContainer.createEl("button", { text: "Copy to Clipboard", cls: "mod-cta" });
+		copyBtn.addEventListener("click", () => {
+			navigator.clipboard.writeText(this.suggestion);
+			new Notice("Copied to clipboard");
+			this.close();
+		});
+
+		if (this.editor) {
+			if (this.type === 'tags') {
+				const appendBtn = buttonContainer.createEl("button", { text: "Append Tags", cls: "mod-cta" });
+				appendBtn.addEventListener("click", () => {
+					const currentContent = this.editor!.getValue();
+					const tags = this.suggestion.split(', ').map(tag => `#${tag}`).join(' ');
+					this.editor!.setValue(currentContent + '\n\n' + tags);
+					new Notice("Tags appended");
+					this.close();
+				});
+			} else if (this.type === 'polish') {
+				const replaceBtn = buttonContainer.createEl("button", { text: "Replace Content", cls: "mod-cta" });
+				replaceBtn.addEventListener("click", () => {
+					const selection = this.editor!.getSelection();
+					if (selection) {
+						this.editor!.replaceSelection(this.suggestion);
+					} else {
+						this.editor!.setValue(this.suggestion);
+					}
+					new Notice("Content replaced");
+					this.close();
+				});
+
+				const insertBtn = buttonContainer.createEl("button", { text: "Insert Below", cls: "mod-cta" });
+				insertBtn.addEventListener("click", () => {
+					const currentContent = this.editor!.getValue();
+					this.editor!.setValue(currentContent + '\n\n' + this.suggestion);
+					new Notice("Content inserted");
+					this.close();
+				});
+			} else {
+				const insertBtn = buttonContainer.createEl("button", { text: "Insert at Cursor", cls: "mod-cta" });
+				insertBtn.addEventListener("click", () => {
+					this.editor!.replaceSelection(this.suggestion);
+					new Notice("Content inserted");
+					this.close();
+				});
+			}
+		}
+
+		const closeBtn = buttonContainer.createEl("button", { text: "Close" });
+		closeBtn.addEventListener("click", () => this.close());
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+// Modal for text input
+class TextInputModal extends Modal {
+	title: string;
+	onSubmit: (result: string) => void;
+	result: string = '';
+	plugin: AIMarkdownAssistantPlugin;
+	static readonly MAX_BUFFER_SIZE = 10; // Maximum number of buffered texts
+
+	constructor(app: App, title: string, onSubmit: (result: string) => void, plugin?: AIMarkdownAssistantPlugin) {
+		super(app);
+		this.title = title;
+		this.onSubmit = onSubmit;
+		this.plugin = plugin || (app as any).plugins?.plugins?.['ai-markdown-assistant'];
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: this.title });
+
+		// Show buffer section if there are previous entries
+		if (AIMarkdownAssistantPlugin.textInputBuffer.length > 0) {
+			const bufferSection = contentEl.createEl("div", { cls: "text-buffer-section" });
+			bufferSection.createEl("h4", { text: "📝 Previously Used Text:" });
+			bufferSection.style.marginBottom = "15px";
+
+			const bufferList = bufferSection.createEl("div", { cls: "buffer-list" });
+			bufferList.style.maxHeight = "150px";
+			bufferList.style.overflowY = "auto";
+			bufferList.style.border = "1px solid var(--background-modifier-border)";
+			bufferList.style.borderRadius = "4px";
+			bufferList.style.marginBottom = "10px";
+
+			AIMarkdownAssistantPlugin.textInputBuffer.forEach((bufferedText, index) => {
+				const bufferItem = bufferList.createEl("div", { cls: "buffer-item" });
+				bufferItem.style.padding = "8px";
+				bufferItem.style.borderBottom = "1px solid var(--background-modifier-border-hover)";
+				bufferItem.style.cursor = "pointer";
+				bufferItem.style.transition = "background-color 0.2s";
+
+				const preview = bufferedText.length > 80 ? 
+					bufferedText.substring(0, 80) + "..." : 
+					bufferedText;
+				
+				bufferItem.createEl("div", { 
+					text: preview,
+					cls: "buffer-preview"
+				});
+				const metaEl = bufferItem.createEl("div", { 
+					text: `${bufferedText.length} characters`,
+					cls: "buffer-meta"
+				});
+				metaEl.style.fontSize = "0.8em";
+				metaEl.style.color = "var(--text-muted)";
+
+				bufferItem.addEventListener("click", () => {
+					this.result = bufferedText;
+					const inputEl = contentEl.querySelector(".text-input-area") as HTMLTextAreaElement;
+					if (inputEl) {
+						inputEl.value = bufferedText;
+						inputEl.focus();
+						inputEl.setSelectionRange(bufferedText.length, bufferedText.length);
+					}
+				});
+
+				bufferItem.addEventListener("mouseenter", () => {
+					bufferItem.style.backgroundColor = "var(--background-modifier-hover)";
+				});
+
+				bufferItem.addEventListener("mouseleave", () => {
+					bufferItem.style.backgroundColor = "";
+				});
+			});
+
+			// Add clear buffer button
+			const clearBufferBtn = bufferSection.createEl("button", { 
+				text: "Clear History", 
+				cls: "ai-button-small" 
+			});
+			clearBufferBtn.style.fontSize = "0.8em";
+			clearBufferBtn.style.padding = "4px 8px";
+			clearBufferBtn.addEventListener("click", async () => {
+				AIMarkdownAssistantPlugin.textInputBuffer = [];
+				// Save buffer to settings
+				if (this.plugin) {
+					await this.plugin.saveTextInputBuffer();
+				}
+				new Notice("Text input history cleared");
+				this.close();
+				// Reopen the modal to refresh the display
+				new TextInputModal(this.app, this.title, this.onSubmit, this.plugin).open();
+			});
+		}
+
+		const inputEl = contentEl.createEl("textarea", { 
+			attr: { 
+				rows: "10",
+				cols: "50",
+				placeholder: "Enter your text here..." 
+			},
+			cls: "text-input-area"
+		});
+		
+		inputEl.style.width = "100%";
+		inputEl.style.minHeight = "200px";
+		inputEl.style.marginBottom = "15px";
+
+		inputEl.addEventListener('input', (e) => {
+			this.result = (e.target as HTMLTextAreaElement).value;
+		});
+
+		const buttonContainer = contentEl.createEl("div", { cls: "ai-modal-buttons" });
+
+		const submitBtn = buttonContainer.createEl("button", { text: "Submit", cls: "mod-cta" });
+		submitBtn.addEventListener("click", async () => {
+			// Save to buffer if text is not empty and not already in buffer
+			if (this.result.trim() && !AIMarkdownAssistantPlugin.textInputBuffer.includes(this.result.trim())) {
+				AIMarkdownAssistantPlugin.textInputBuffer.unshift(this.result.trim());
+				// Keep only the most recent entries
+				if (AIMarkdownAssistantPlugin.textInputBuffer.length > TextInputModal.MAX_BUFFER_SIZE) {
+					AIMarkdownAssistantPlugin.textInputBuffer = AIMarkdownAssistantPlugin.textInputBuffer.slice(0, TextInputModal.MAX_BUFFER_SIZE);
+				}
+				// Save buffer to settings
+				if (this.plugin) {
+					await this.plugin.saveTextInputBuffer();
+				}
+			}
+			this.onSubmit(this.result);
+			this.close();
+		});
+
+		const cancelBtn = buttonContainer.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => {
+			this.onSubmit('');
+			this.close();
+		});
+
+		// Focus the input
+		inputEl.focus();
+
+		// Handle Enter key (Ctrl+Enter to submit)
+		inputEl.addEventListener('keydown', async (e) => {
+			if (e.ctrlKey && e.key === 'Enter') {
+				// Save to buffer if text is not empty and not already in buffer
+				if (this.result.trim() && !AIMarkdownAssistantPlugin.textInputBuffer.includes(this.result.trim())) {
+					AIMarkdownAssistantPlugin.textInputBuffer.unshift(this.result.trim());
+					// Keep only the most recent entries
+					if (AIMarkdownAssistantPlugin.textInputBuffer.length > TextInputModal.MAX_BUFFER_SIZE) {
+						AIMarkdownAssistantPlugin.textInputBuffer = AIMarkdownAssistantPlugin.textInputBuffer.slice(0, TextInputModal.MAX_BUFFER_SIZE);
+					}
+					// Save buffer to settings
+					if (this.plugin) {
+						await this.plugin.saveTextInputBuffer();
+					}
+				}
+				this.onSubmit(this.result);
+				this.close();
+			}
+		});
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+// Modal for analyzing entered text
+class TextAnalysisModal extends Modal {
+	content: string;
+	plugin: AIMarkdownAssistantPlugin;
+
+	constructor(app: App, content: string, plugin: AIMarkdownAssistantPlugin) {
+		super(app);
+		this.content = content;
+		this.plugin = plugin;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: "Choose AI Analysis" });
+
+		// Show a preview of the content
+		const previewEl = contentEl.createEl("div", { cls: "content-preview" });
+		previewEl.createEl("h4", { text: "Content Preview:" });
+		const preview = contentEl.createEl("pre", { 
+			text: this.content.substring(0, 200) + (this.content.length > 200 ? "..." : ""),
+			cls: "ai-suggestion"
+		});
+		preview.style.maxHeight = "100px";
+		preview.style.overflow = "auto";
+
+		// Action buttons
+		const buttonContainer = contentEl.createEl("div", { cls: "ai-modal-buttons" });
+
+		const tagBtn = buttonContainer.createEl("button", { text: "Suggest Tags", cls: "ai-button" });
+		tagBtn.addEventListener("click", async () => {
+			this.close();
+			try {
+				new Notice('Generating tags...');
+				const tags = await this.plugin.aiService.suggestTags(this.content);
+				if (tags.length > 0) {
+					new SuggestionModal(this.app, 'Suggested Tags', tags.join(', '), 'tags-input', null).open();
+				} else {
+					new Notice('No tags suggested');
+				}
+			} catch (error) {
+				new Notice(`Error suggesting tags: ${error}`);
+			}
+		});
+
+		const titleBtn = buttonContainer.createEl("button", { text: "Suggest Title", cls: "ai-button" });
+		titleBtn.addEventListener("click", async () => {
+			this.close();
+			try {
+				new Notice('Generating title...');
+				const title = await this.plugin.aiService.suggestTitle(this.content);
+				if (title) {
+					new SuggestionModal(this.app, 'Suggested Title', title, 'title-input', null).open();
+				} else {
+					new Notice('No title suggested');
+				}
+			} catch (error) {
+				new Notice(`Error suggesting title: ${error}`);
+			}
+		});
+
+		const summaryBtn = buttonContainer.createEl("button", { text: "Summarize", cls: "ai-button" });
+		summaryBtn.addEventListener("click", async () => {
+			this.close();
+			try {
+				new Notice('Generating summary...');
+				const summary = await this.plugin.aiService.summarizeContent(this.content);
+				if (summary) {
+					new SuggestionModal(this.app, 'Content Summary', summary, 'summary-input', null).open();
+				} else {
+					new Notice('No summary generated');
+				}
+			} catch (error) {
+				new Notice(`Error summarizing content: ${error}`);
+			}
+		});
+
+		const polishBtn = buttonContainer.createEl("button", { text: "Polish Content", cls: "ai-button" });
+		polishBtn.addEventListener("click", async () => {
+			this.close();
+			try {
+				new Notice('Polishing content...');
+				const polished = await this.plugin.aiService.polishContent(this.content);
+				if (polished && polished !== this.content) {
+					new SuggestionModal(this.app, 'Polished Content', polished, 'polish-input', null).open();
+				} else {
+					new Notice('No improvements suggested');
+				}
+			} catch (error) {
+				new Notice(`Error polishing content: ${error}`);
+			}
+		});
+
+		const similarBtn = buttonContainer.createEl("button", { text: "Find Similar Notes", cls: "ai-button" });
+		similarBtn.addEventListener("click", async () => {
+			this.close();
+			try {
+				// Get or create sidebar view
+				const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+				let sidebarView: AIAssistantView;
+				
+				if (leaves.length > 0) {
+					sidebarView = leaves[0].view as AIAssistantView;
+				} else {
+					// Activate the sidebar first
+					await this.plugin.activateView();
+					const newLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_AI_ASSISTANT);
+					if (newLeaves.length > 0) {
+						sidebarView = newLeaves[0].view as AIAssistantView;
+					} else {
+						new Notice('Could not open AI sidebar');
+						return;
+					}
+				}
+				
+				new Notice('Finding similar notes...');
+				const vaultPath = (this.app.vault.adapter as any).basePath;
+				const similarNotes = await this.plugin.aiService.findSimilarNotes(
+					this.content,
+					null,
+					vaultPath,
+					this.plugin.settings.maxSimilarNotes
+				);
+				
+				// Display results in sidebar
+				sidebarView.displaySimilarNotesResults(similarNotes);
+				
+				if (similarNotes.length > 0) {
+					new Notice(`✅ Found ${similarNotes.length} similar notes! Check the sidebar results.`);
+				} else {
+					new Notice('❌ No similar notes found');
+				}
+			} catch (error) {
+				new Notice(`Error finding similar notes: ${error}`);
+			}
+		});
+
+		const cancelBtn = buttonContainer.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+// Modal for model selection
+class ModelSelectionModal extends Modal {
+	availableModels: string[];
+	currentModel: string;
+	title: string;
+	description: string;
+	onSelect: (model: string) => void;
+
+	constructor(
+		app: App, 
+		availableModels: string[], 
+		currentModel: string,
+		title: string,
+		description: string,
+		onSelect: (model: string) => void
+	) {
+		super(app);
+		this.availableModels = availableModels;
+		this.currentModel = currentModel;
+		this.title = title;
+		this.description = description;
+		this.onSelect = onSelect;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: this.title });
+		
+		if (this.description) {
+			contentEl.createEl("p", { text: this.description, cls: "model-description" });
+		}
+
+		// Current model indicator
+		const currentEl = contentEl.createEl("div", { cls: "current-model" });
+		currentEl.createEl("strong", { text: "Current Model: " });
+		currentEl.createEl("span", { text: this.currentModel, cls: "current-model-name" });
+
+		// Model list
+		const modelListEl = contentEl.createEl("div", { cls: "model-list" });
+
+		if (this.availableModels.length === 0) {
+			modelListEl.createEl("p", { 
+				text: "No models available. Make sure Ollama is running and has models installed.",
+				cls: "no-models-message"
+			});
+		} else {
+			this.availableModels.forEach(model => {
+				const modelEl = modelListEl.createEl("div", { 
+					cls: `model-item ${model === this.currentModel ? 'current' : ''}` 
+				});
+				
+				const nameEl = modelEl.createEl("div", { 
+					text: model,
+					cls: "model-name"
+				});
+
+				if (model === this.currentModel) {
+					nameEl.createEl("span", { text: " (current)", cls: "current-indicator" });
+				}
+
+				modelEl.addEventListener("click", () => {
+					this.onSelect(model);
+					this.close();
+				});
+
+				// Add hover effect
+				modelEl.addEventListener("mouseenter", () => {
+					modelEl.addClass("hover");
+				});
+				modelEl.addEventListener("mouseleave", () => {
+					modelEl.removeClass("hover");
+				});
+			});
+		}
+
+		// Cancel button
+		const buttonContainer = contentEl.createEl("div", { cls: "ai-modal-buttons" });
+		const cancelBtn = buttonContainer.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+// Settings tab
+class AIMarkdownAssistantSettingTab extends PluginSettingTab {
+	plugin: AIMarkdownAssistantPlugin;
+
+	constructor(app: App, plugin: AIMarkdownAssistantPlugin) {
+		super(app, plugin);
+		this.plugin = plugin;
+	}
+
+	display(): void {
+		const { containerEl } = this;
+
+		containerEl.empty();
+
+		containerEl.createEl('h2', { text: 'AI Markdown Assistant Settings' });
+
+		new Setting(containerEl)
+			.setName('Ollama URL')
+			.setDesc('The URL where Ollama is running')
+			.addText(text => text
+				.setPlaceholder('http://localhost:11434')
+				.setValue(this.plugin.settings.ollamaUrl)
+				.onChange(async (value) => {
+					this.plugin.settings.ollamaUrl = value;
+					await this.plugin.saveSettings();
+				}));
+
+		// Model Management Section
+		containerEl.createEl('h3', { text: 'Model Management' });
+
+		// Refresh models button
+		new Setting(containerEl)
+			.setName('Refresh Available Models')
+			.setDesc('Query Ollama for available models')
+			.addButton(button => button
+				.setButtonText('Refresh Models')
+				.setCta()
+				.onClick(async () => {
+					button.setButtonText('Refreshing...');
+					button.setDisabled(true);
+					try {
+						await this.plugin.refreshModelsWithFeedback();
+						// Refresh the settings display to update dropdowns
+						this.display();
+					} catch (error) {
+						new Notice(`Error refreshing models: ${error}`);
+					} finally {
+						button.setButtonText('Refresh Models');
+						button.setDisabled(false);
+					}
+				}));
+
+		// Generation model selection
+		const generationSetting = new Setting(containerEl)
+			.setName('Generation Model')
+			.setDesc('Model to use for text generation tasks (tags, titles, summaries, etc.)');
+
+		// Get available models using the same method as the command
+		this.plugin.getAvailableModels().then(availableModels => {
+			if (availableModels.length > 0) {
+				// Clear any existing controls
+				generationSetting.controlEl.empty();
+				
+				generationSetting.addDropdown(dropdown => {
+					// Add available models to dropdown
+					availableModels.forEach(model => {
+						dropdown.addOption(model, model);
+					});
+					
+					// Set current value (or first model if current isn't available)
+					const currentModel = this.plugin.settings.generationModel;
+					if (availableModels.includes(currentModel)) {
+						dropdown.setValue(currentModel);
+					} else if (availableModels.length > 0) {
+						// Current model isn't available, default to first available model
+						dropdown.setValue(availableModels[0]);
+						this.plugin.settings.generationModel = availableModels[0];
+						this.plugin.saveSettings();
+					}
+					
+					dropdown.onChange(async (value) => {
+						this.plugin.settings.generationModel = value;
+						await this.plugin.saveSettings();
+						this.plugin.aiService.setGenerationModel(value);
+						new Notice(`Generation model set to: ${value}`);
+					});
+				});
+			} else {
+				// Fallback to text input if no models found
+				generationSetting.addText(text => text
+					.setPlaceholder('phi4-mini')
+					.setValue(this.plugin.settings.generationModel)
+					.onChange(async (value) => {
+						this.plugin.settings.generationModel = value;
+						await this.plugin.saveSettings();
+						this.plugin.aiService.setGenerationModel(value);
+					}));
+			}
+		}).catch(error => {
+			console.error('Error loading generation models for settings:', error);
+			// Fallback to text input on error
+			generationSetting.addText(text => text
+				.setPlaceholder('phi4-mini')
+				.setValue(this.plugin.settings.generationModel)
+				.onChange(async (value) => {
+					this.plugin.settings.generationModel = value;
+					await this.plugin.saveSettings();
+					this.plugin.aiService.setGenerationModel(value);
+				}));
+		});
+
+		// Embedding model selection
+		const embeddingSetting = new Setting(containerEl)
+			.setName('Embedding Model')
+			.setDesc('Model to use for creating embeddings (finding similar notes)');
+
+		// Get embedding-specific models for the dropdown
+		this.plugin.aiService.getAvailableEmbeddingModels().then(embeddingModels => {
+			if (embeddingModels.length > 0) {
+				// Clear any existing controls
+				embeddingSetting.controlEl.empty();
+				
+				embeddingSetting.addDropdown(dropdown => {
+					// Add only embedding models to dropdown
+					embeddingModels.forEach(model => {
+						dropdown.addOption(model, model);
+					});
+					
+					// Set current value (or first embedding model if current isn't an embedding model)
+					const currentModel = this.plugin.settings.embeddingModel;
+					if (embeddingModels.includes(currentModel)) {
+						dropdown.setValue(currentModel);
+					} else if (embeddingModels.length > 0) {
+						// Current model isn't an embedding model, default to first embedding model
+						dropdown.setValue(embeddingModels[0]);
+						this.plugin.settings.embeddingModel = embeddingModels[0];
+						this.plugin.saveSettings();
+					}
+					
+					dropdown.onChange(async (value) => {
+						this.plugin.settings.embeddingModel = value;
+						await this.plugin.saveSettings();
+						this.plugin.aiService.setEmbeddingModel(value);
+						new Notice(`Embedding model set to: ${value}. Note: This will require rebuilding the embeddings cache.`);
+					});
+				});
+			} else {
+				// Fallback to text input if no embedding models found
+				embeddingSetting.addText(text => text
+					.setPlaceholder('nomic-embed-text')
+					.setValue(this.plugin.settings.embeddingModel)
+					.onChange(async (value) => {
+						this.plugin.settings.embeddingModel = value;
+						await this.plugin.saveSettings();
+						this.plugin.aiService.setEmbeddingModel(value);
+					}));
+			}
+		}).catch(error => {
+			console.error('Error loading embedding models for settings:', error);
+			// Fallback to text input on error
+			embeddingSetting.addText(text => text
+				.setPlaceholder('nomic-embed-text')
+				.setValue(this.plugin.settings.embeddingModel)
+				.onChange(async (value) => {
+					this.plugin.settings.embeddingModel = value;
+					await this.plugin.saveSettings();
+					this.plugin.aiService.setEmbeddingModel(value);
+				}));
+		});
+
+		// Show model info if available
+		if (this.plugin.settings.availableModels.length > 0) {
+			const modelInfo = containerEl.createEl('div', { cls: 'model-info' });
+			modelInfo.createEl('p', { 
+				text: `${this.plugin.settings.availableModels.length} models available`,
+				cls: 'model-count'
+			});
+			
+			if (this.plugin.settings.lastModelRefresh > 0) {
+				const refreshTime = new Date(this.plugin.settings.lastModelRefresh).toLocaleString();
+				modelInfo.createEl('p', { 
+					text: `Last refreshed: ${refreshTime}`,
+					cls: 'model-refresh-time'
+				});
+			}
+		} else {
+			const noModelsEl = containerEl.createEl('div', { cls: 'no-models-warning' });
+			noModelsEl.createEl('p', { 
+				text: '⚠️ No models loaded. Click "Refresh Models" to load available models from Ollama.',
+				cls: 'warning-text'
+			});
+		}
+
+		containerEl.createEl('h3', { text: 'General Settings' });
+
+		new Setting(containerEl)
+			.setName('Auto-update Embeddings')
+			.setDesc('Automatically update embeddings when files are saved')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.autoUpdateEmbeddings)
+				.onChange(async (value) => {
+					this.plugin.settings.autoUpdateEmbeddings = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName('Max Similar Notes')
+			.setDesc('Maximum number of similar notes to show (1-10)')
+			.addSlider(slider => slider
+				.setLimits(1, 10, 1)
+				.setValue(this.plugin.settings.maxSimilarNotes)
+				.setDynamicTooltip()
+				.onChange(async (value) => {
+					this.plugin.settings.maxSimilarNotes = value;
+					await this.plugin.saveSettings();
+				}));
+
+		// Test connection button
+		new Setting(containerEl)
+			.setName('Test Connection')
+			.setDesc('Test connection to Ollama server')
+			.addButton(button => button
+				.setButtonText('Test Connection')
+				.setCta()
+				.onClick(async () => {
+					await this.plugin.testConnectionWithFeedback(true); // Show notice for settings
+				}));
+	}
+}

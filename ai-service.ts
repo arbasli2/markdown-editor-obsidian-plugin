@@ -1,0 +1,829 @@
+import { requestUrl } from 'obsidian';
+import * as fs from 'fs';
+import * as path from 'path';
+
+interface SimilarNote {
+	path: string;
+	name: string;
+	relative_path: string;
+	similarity: number;
+}
+
+interface EmbeddingCacheItem {
+	embedding: number[];
+	mod_time: number;
+	created: string;
+}
+
+interface EmbeddingCache {
+	[key: string]: EmbeddingCacheItem;
+}
+
+export class AIService {
+	baseUrl: string;
+	model: string;
+	embeddingModel: string;
+	embeddingsCache: EmbeddingCache;
+	cacheFile: string | null;
+	currentNotesDir: string | null;
+	private updateQueue: Set<string>;
+	private updateTimer: NodeJS.Timeout | null;
+
+	constructor(baseUrl: string = 'http://localhost:11434') {
+		this.baseUrl = baseUrl;
+		this.model = 'phi4-mini:latest';
+		this.embeddingModel = 'nomic-embed-text:latest';
+		this.embeddingsCache = {};
+		this.cacheFile = null;
+		this.currentNotesDir = null;
+		this.updateQueue = new Set();
+		this.updateTimer = null;
+	}
+
+	/**
+	 * Load embeddings cache from disk
+	 */
+	private loadEmbeddingsCache(): void {
+		if (!this.cacheFile) {
+			this.embeddingsCache = {};
+			return;
+		}
+
+		try {
+			if (fs.existsSync(this.cacheFile)) {
+				const data = fs.readFileSync(this.cacheFile, 'utf-8');
+				this.embeddingsCache = JSON.parse(data);
+				console.log(`Loaded embeddings cache with ${Object.keys(this.embeddingsCache).length} entries`);
+			} else {
+				this.embeddingsCache = {};
+			}
+		} catch (error) {
+			console.error(`Error loading embeddings cache: ${error}`);
+			this.embeddingsCache = {};
+		}
+	}
+
+	/**
+	 * Ensure cache is loaded (lazy loading)
+	 */
+	private ensureCacheLoaded(): void {
+		if (Object.keys(this.embeddingsCache).length === 0 && this.cacheFile) {
+			console.log(`📁 Loading cache for: ${this.currentNotesDir}`);
+			this.loadEmbeddingsCache();
+		}
+	}
+
+	/**
+	 * Set the notes directory and switch to its local cache
+	 */
+	setNotesDirectory(notesDir: string): boolean {
+		if (!notesDir || !fs.existsSync(notesDir)) {
+			return false;
+		}
+
+		// Normalize the path
+		notesDir = path.resolve(notesDir);
+
+		// If we're already using this directory, no need to change
+		if (this.currentNotesDir === notesDir) {
+			return true;
+		}
+
+		// Save current cache before switching
+		if (this.currentNotesDir !== null && Object.keys(this.embeddingsCache).length > 0) {
+			this.saveEmbeddingsCache();
+		}
+
+		// Update the notes directory
+		this.currentNotesDir = notesDir;
+
+		// Create .obsidian/plugins/ai-markdown-assistant directory in the notes folder
+		const obsidianDir = path.join(notesDir, '.obsidian');
+		const pluginsDir = path.join(obsidianDir, 'plugins');
+		const pluginDir = path.join(pluginsDir, 'ai-markdown-assistant');
+		
+		try {
+			if (!fs.existsSync(pluginDir)) {
+				fs.mkdirSync(pluginDir, { recursive: true });
+			}
+		} catch (error) {
+			console.error(`Error creating plugin directory: ${error}`);
+			return false;
+		}
+
+		// Set cache file path within the plugin directory (but don't load yet)
+		this.cacheFile = path.join(pluginDir, 'embeddings_cache.json');
+
+		// Clear current cache - will be loaded lazily when needed
+		this.embeddingsCache = {};
+
+		return true;
+	}
+
+	/**
+	 * Save embeddings cache to disk
+	 */
+	private saveEmbeddingsCache(): void {
+		if (!this.cacheFile) {
+			console.log("No cache file set - cannot save cache");
+			return;
+		}
+
+		try {
+			fs.writeFileSync(this.cacheFile, JSON.stringify(this.embeddingsCache, null, 2));
+			console.log("Embeddings cache saved to disk");
+		} catch (error) {
+			console.error(`Error saving embeddings cache: ${error}`);
+		}
+	}
+
+	/**
+	 * Get file modification time
+	 */
+	private getFileModTime(filePath: string): number {
+		try {
+			const stats = fs.statSync(filePath);
+			return stats.mtimeMs;
+		} catch {
+			return 0;
+		}
+	}
+
+	/**
+	 * Create a unique cache key based on content hash only
+	 * Same content should always have the same cache key, regardless of source
+	 */
+	private createCacheKey(text: string, filePath?: string): string {
+		// Always use content hash for consistency - ignore file path for caching
+		const crypto = require('crypto');
+		const textHash = crypto.createHash('md5').update(text).digest('hex');
+		
+		// Use only content hash for cache key to ensure identical content 
+		// gets the same cached embedding regardless of source (query vs file)
+		return `content_${textHash}`;
+	}
+
+	/**
+	 * Check if Ollama server is running
+	 */
+	async isOllamaAvailable(): Promise<boolean> {
+		try {
+			const response = await requestUrl({
+				url: `${this.baseUrl}/api/tags`,
+				method: 'GET'
+			});
+			return response.status === 200;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Get list of available models from Ollama
+	 */
+	async getAvailableModels(): Promise<string[]> {
+		try {
+			const response = await requestUrl({
+				url: `${this.baseUrl}/api/tags`,
+				method: 'GET'
+			});
+
+			if (response.status === 200) {
+				const data = response.json;
+				const models: string[] = [];
+				
+				for (const model of data.models || []) {
+					const modelName = model.name || '';
+					if (modelName) {
+						models.push(modelName); // Keep the full model name with tag
+					}
+				}
+				
+				return models.sort();
+			} else {
+				console.error(`Error getting models: HTTP ${response.status}`);
+				return [];
+			}
+		} catch (error) {
+			console.error(`Error getting available models: ${error}`);
+			return [];
+		}
+	}
+
+	/**
+	 * Get list of available embedding models from Ollama (filtered for embedding-specific models)
+	 */
+	async getAvailableEmbeddingModels(): Promise<string[]> {
+		try {
+			const allModels = await this.getAvailableModels();
+			
+			// Filter for models that contain "embed" in their name (case-insensitive)
+			const embeddingModels = allModels.filter(modelName => {
+				return modelName.toLowerCase().includes('embed');
+			});
+			
+			// If no embedding models found, return all models (fallback)
+			if (embeddingModels.length === 0) {
+				console.log('No embedding-specific models found, returning all models');
+				return allModels;
+			}
+			
+			console.log(`Found ${embeddingModels.length} embedding models out of ${allModels.length} total models`);
+			return embeddingModels;
+		} catch (error) {
+			console.error(`Error getting available embedding models: ${error}`);
+			return [];
+		}
+	}
+
+	/**
+	 * Set the model to use for text generation
+	 */
+	setGenerationModel(modelName: string): void {
+		console.log(`AIService - Setting generation model from '${this.model}' to '${modelName}'`);
+		this.model = modelName;
+		console.log(`AIService - Generation model set to: ${this.model}`);
+		// Note: Model preferences are now saved via the main plugin settings, not here
+	}
+
+	/**
+	 * Set the model to use for embeddings
+	 */
+	setEmbeddingModel(modelName: string): void {
+		console.log(`AIService - Setting embedding model from '${this.embeddingModel}' to '${modelName}'`);
+		this.embeddingModel = modelName;
+		console.log(`AIService - Embedding model set to: ${this.embeddingModel}`);
+		// Note: Model preferences are now saved via the main plugin settings, not here
+	}
+
+	/**
+	 * Get currently selected models
+	 */
+	getCurrentModels(): { generation: string; embedding: string } {
+		return {
+			generation: this.model,
+			embedding: this.embeddingModel
+		};
+	}
+
+	/**
+	 * Get embedding for text using Ollama with caching
+	 */
+	async getEmbedding(text: string, filePath?: string, forceUpdate = false, autoSave = true): Promise<number[] | null> {
+		// Ensure cache is loaded
+		this.ensureCacheLoaded();
+
+		const cacheKey = this.createCacheKey(text, filePath);
+
+		// Check cache if not forcing update
+		if (!forceUpdate && this.embeddingsCache[cacheKey]) {
+			const cachedItem = this.embeddingsCache[cacheKey];
+
+			// Since we're now using content-based cache keys, 
+			// if the key exists, the content matches, so we can use the cached embedding
+			console.log(`Using cached embedding for content hash: ${cacheKey.substring(0, 20)}...`);
+			return cachedItem.embedding;
+		}
+
+		// Get new embedding from Ollama
+		try {
+			console.log(`Getting new embedding for ${cacheKey}`);
+			
+			// Create deterministic seed from text content
+			const crypto = require('crypto');
+			const textSeed = parseInt(crypto.createHash('md5').update(text).digest('hex').substring(0, 8), 16);
+			
+			const requestBody: any = {
+				model: this.embeddingModel,
+				prompt: text.substring(0, 8000), // Limit text length
+				options: {
+					seed: textSeed  // Always use deterministic seed for consistent embeddings
+				}
+			};
+			
+			const response = await requestUrl({
+				url: `${this.baseUrl}/api/embeddings`,
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json'
+				},
+				body: JSON.stringify(requestBody)
+			});
+
+			if (response.status === 200) {
+				const data = response.json;
+				const embedding = data.embedding;
+
+				if (embedding) {
+					// Cache the embedding
+					this.embeddingsCache[cacheKey] = {
+						embedding,
+						mod_time: filePath ? this.getFileModTime(filePath) : Date.now(),
+						created: new Date().toISOString()
+					};
+
+					// Auto-save cache only if requested
+					if (autoSave) {
+						this.saveEmbeddingsCache();
+					}
+					return embedding;
+				}
+			} else {
+				console.error(`Error getting embedding: ${response.status} - ${response.text || 'Unknown error'}`);
+				return null;
+			}
+		} catch (error) {
+			console.error(`Error getting embedding from Ollama: ${error}`);
+			return null;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Calculate cosine similarity between two vectors
+	 */
+	cosineSimilarity(vecA: number[], vecB: number[]): number {
+		if (!vecA || !vecB || vecA.length !== vecB.length) {
+			return 0.0;
+		}
+
+		const dotProduct = vecA.reduce((sum, a, i) => sum + a * vecB[i], 0);
+		const magnitudeA = Math.sqrt(vecA.reduce((sum, a) => sum + a * a, 0));
+		const magnitudeB = Math.sqrt(vecB.reduce((sum, b) => sum + b * b, 0));
+
+		if (magnitudeA === 0 || magnitudeB === 0) {
+			return 0.0;
+		}
+
+		return dotProduct / (magnitudeA * magnitudeB);
+	}
+
+	/**
+	 * Find similar notes using embeddings
+	 */
+	async findSimilarNotes(
+		currentContent: string,
+		currentFilePath: string | null,
+		notesDir: string,
+		maxResults = 5
+	): Promise<SimilarNote[]> {
+		if (!currentContent.trim()) {
+			return [];
+		}
+
+		// Set the notes directory (this will switch to the local cache)
+		if (!this.setNotesDirectory(notesDir)) {
+			console.log(`Invalid notes directory: ${notesDir}`);
+			return [];
+		}
+
+		// Get embedding for current content
+		console.log(`📝 Getting embedding for current content (${currentContent.length} chars)`);
+		console.log(`📁 Current file path: ${currentFilePath}`);
+		const currentEmbedding = await this.getEmbedding(
+			currentContent,
+			currentFilePath && fs.existsSync(currentFilePath) ? currentFilePath : undefined
+		);
+
+		if (!currentEmbedding) {
+			console.log("❌ Failed to get embedding for current content");
+			return [];
+		}
+
+		console.log(`✅ Got current embedding (${currentEmbedding.length} dimensions)`);
+		const similarNotes: SimilarNote[] = [];
+
+		// Process all markdown files in the directory
+		try {
+			const files = this.getAllMarkdownFiles(notesDir);
+			console.log(`🔍 Processing ${files.length} markdown files for similarity`);
+
+			for (const filePath of files) {
+				try {
+					// Read file content
+					const content = fs.readFileSync(filePath, 'utf-8');
+
+					if (!content.trim()) {
+						continue;
+					}
+
+					// Normalize the content to match how getCurrentContent() processes text
+					const normalizedContent = content.trim();
+
+					// Get embedding for this file
+					const fileEmbedding = await this.getEmbedding(normalizedContent, filePath);
+
+					if (fileEmbedding) {
+						const similarity = this.cosineSimilarity(currentEmbedding, fileEmbedding);
+						
+						// Check if this is the current file
+						const isCurrentFile = currentFilePath && path.resolve(filePath) === path.resolve(currentFilePath);
+						
+						console.log(`📊 ${path.basename(filePath)}: similarity = ${similarity.toFixed(4)}${isCurrentFile ? ' (current file)' : ''}`);
+
+						if (similarity > 0.1) { // Only include if similarity is meaningful
+							similarNotes.push({
+								path: filePath,
+								name: path.basename(filePath),
+								relative_path: path.relative(notesDir, filePath),
+								similarity
+							});
+						}
+					} else {
+						console.log(`⚠️ Failed to get embedding for ${path.basename(filePath)}`);
+					}
+				} catch (error) {
+					console.error(`Error processing file ${filePath}: ${error}`);
+				}
+			}
+		} catch (error) {
+			console.error(`Error scanning notes directory: ${error}`);
+		}
+
+		// Sort by similarity and return top results
+		similarNotes.sort((a, b) => b.similarity - a.similarity);
+		console.log(`🎯 Found ${similarNotes.length} similar notes above threshold (0.1)`);
+		return similarNotes.slice(0, maxResults);
+	}
+
+	/**
+	 * Get all markdown files in a directory recursively
+	 */
+	private getAllMarkdownFiles(dir: string): string[] {
+		const markdownFiles: string[] = [];
+
+		const scanDir = (currentDir: string) => {
+			try {
+				const entries = fs.readdirSync(currentDir);
+
+				for (const entry of entries) {
+					const fullPath = path.join(currentDir, entry);
+					const stat = fs.statSync(fullPath);
+
+					if (stat.isDirectory() && entry !== '.obsidian') {
+						scanDir(fullPath);
+					} else if (stat.isFile() && (entry.toLowerCase().endsWith('.md') || entry.toLowerCase().endsWith('.markdown'))) {
+						markdownFiles.push(fullPath);
+					}
+				}
+			} catch (error) {
+				console.error(`Error scanning directory ${currentDir}: ${error}`);
+			}
+		};
+
+		scanDir(dir);
+		return markdownFiles;
+	}
+
+	/**
+	 * Generate text using Ollama
+	 */
+	async generateText(prompt: string, temperature = 0.7, maxTokens = 500): Promise<string> {
+		try {
+			// Validate that we have a model set
+			if (!this.model || this.model.trim() === '') {
+				console.error('AIService - No generation model set!');
+				return 'Error: No generation model configured. Please select a model in the plugin settings.';
+			}
+			
+			const apiUrl = `${this.baseUrl}/api/generate`;
+			console.log(`AIService - Calling Ollama with:`);
+			console.log(`  - Base URL: ${this.baseUrl}`);
+			console.log(`  - Full API URL: ${apiUrl}`);
+			console.log(`  - Model: ${this.model}`);
+			console.log(`  - Prompt length: ${prompt.length}`);
+			
+			const response = await requestUrl({
+				url: apiUrl,
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json'
+				},
+				body: JSON.stringify({
+					model: this.model,
+					prompt: prompt,
+					stream: false,
+					options: {
+						temperature: temperature,
+						num_predict: maxTokens
+					}
+				})
+			});
+
+			if (response.status === 200) {
+				const data = response.json;
+				console.log(`Ollama response:`, data);
+				return data.response || "";
+			} else {
+				console.error(`Ollama error status: ${response.status}`, response);
+				if (response.status === 404) {
+					return `Error: Model '${this.model}' not found. Please check if the model is installed or try selecting a different model from the available list.`;
+				} else if (response.status === 500) {
+					return `Error: Model '${this.model}' failed (HTTP 500). This model may be corrupted or incompatible. Try selecting a different model like 'phi4-mini' or 'qwen3:4b'.`;
+				}
+				return `Error: Ollama returned status ${response.status}. Model '${this.model}' may have issues. Try selecting a different model.`;
+			}
+		} catch (error) {
+			console.error(`Error connecting to Ollama:`, error);
+			if (error.toString().includes('500')) {
+				return `Error: Model '${this.model}' failed (HTTP 500). This model may be corrupted or incompatible. Try selecting a different model like 'phi4-mini' or 'qwen3:4b'.`;
+			} else if (error.toString().includes('404')) {
+				return `Error: Model '${this.model}' not found. Please check if the model is installed with 'ollama list' or try selecting a different model.`;
+			} else if (error.toString().includes('ECONNREFUSED')) {
+				return `Error: Cannot connect to Ollama. Please ensure Ollama is running on ${this.baseUrl}`;
+			}
+			return `Error connecting to Ollama: ${error}. Check your connection and model selection.`;
+		}
+	}
+
+	/**
+	 * Suggest tags for the content
+	 */
+	async suggestTags(content: string): Promise<string[]> {
+		console.log(`suggestTags called with content length: ${content.length}`);
+		const prompt = `Below is the content of a markdown note. Please suggest 3-5 relevant tags for this content.
+IMPORTANT: If a tag consists of multiple words, connect them with underscores (e.g., "machine_learning" instead of "machine learning").
+Return only the tags as a comma-separated list, without any additional explanation. important: add a '#' before each tag.
+
+Content:
+${content.substring(0, 2000)}`;
+
+		console.log(`Calling generateText with prompt length: ${prompt.length}`);
+		const result = await this.generateText(prompt, 0.5, 100);
+		console.log(`generateText result:`, result);
+		
+		if (result && !result.startsWith("Error")) {
+			// Parse the tags from the response
+			const tags = result
+				.split(',')
+				.map(tag => tag.trim().replace(/^#/, ''))
+				.filter(tag => tag.length > 0);
+			console.log(`Parsed tags:`, tags);
+			return tags;
+		}
+		
+		console.log(`suggestTags returning empty array because result was:`, result);
+		return [];
+	}
+
+	/**
+	 * Suggest a title for the content
+	 */
+	async suggestTitle(content: string): Promise<string> {
+		const prompt = `Please suggest a concise and descriptive title for this markdown note content.
+Return only the title, without quotation marks or additional explanation.
+
+Content:
+${content.substring(0, 2000)}`;
+
+		const result = await this.generateText(prompt, 0.5, 50);
+		if (result && !result.startsWith("Error")) {
+			return result.trim().replace(/^["']|["']$/g, '');
+		}
+		return "";
+	}
+
+	/**
+	 * Summarize content
+	 */
+	async summarizeContent(content: string): Promise<string> {
+		const prompt = `Please create a concise summary of this markdown note content.
+Keep it to 2-3 sentences that capture the main points.
+
+Content:
+${content.substring(0, 4000)}`;
+
+		const result = await this.generateText(prompt, 0.5, 200);
+		if (result && !result.startsWith("Error")) {
+			return result.trim();
+		}
+		return "";
+	}
+
+	/**
+	 * Polish and improve content
+	 */
+	async polishContent(content: string): Promise<string> {
+		const prompt = `Please improve the clarity, grammar, and readability of this text while maintaining its original meaning and tone.
+Make it more professional and well-structured:
+
+${content}`;
+
+		const result = await this.generateText(prompt, 0.3, 1000);
+		if (result && !result.startsWith("Error")) {
+			return result.trim();
+		}
+		return "";
+	}
+
+	/**
+	 * Generate a note template
+	 */
+	async generateNoteTemplate(context = ""): Promise<string> {
+		const prompt = `Please create a markdown note template for a new note.
+${context ? `The context or topic is: ${context}` : "Make it a general-purpose note template."}
+Include appropriate sections, headings, and placeholders.
+Use proper markdown formatting.`;
+
+		const result = await this.generateText(prompt, 0.7, 500);
+		if (result && !result.startsWith("Error")) {
+			return result;
+		}
+		return "# New Note\n\n## Summary\n\n_Add a brief summary here_\n\n## Details\n\n_Add details here_\n\n## Next Steps\n\n- [ ] First task\n- [ ] Second task";
+	}
+
+	/**
+	 * Update embedding for a specific file
+	 */
+	async updateFileEmbedding(filePath: string, content?: string): Promise<boolean> {
+		if (!content) {
+			try {
+				content = fs.readFileSync(filePath, 'utf-8');
+			} catch (error) {
+				console.error(`Error reading file for embedding update: ${error}`);
+				return false;
+			}
+		}
+
+		// Ensure cache is loaded for current directory
+		this.ensureCacheLoaded();
+
+		// Force update the embedding (this will save the cache automatically)
+		const embedding = await this.getEmbedding(content, filePath, true);
+		if (embedding !== null) {
+			console.log(`✅ Updated embedding cache for: ${path.basename(filePath)}`);
+			return true;
+		} else {
+			console.log(`❌ Failed to update embedding cache for: ${path.basename(filePath)}`);
+			return false;
+		}
+	}
+
+	/**
+	 * Queue file for debounced embedding update (useful for rapid changes)
+	 */
+	queueFileEmbeddingUpdate(filePath: string, content?: string): void {
+		// Add to update queue
+		this.updateQueue.add(filePath);
+		
+		// Clear existing timer
+		if (this.updateTimer) {
+			clearTimeout(this.updateTimer);
+		}
+		
+		// Set new timer for batched updates
+		this.updateTimer = setTimeout(async () => {
+			const filesToUpdate = Array.from(this.updateQueue);
+			this.updateQueue.clear();
+			
+			console.log(`🔄 Processing batched embedding updates for ${filesToUpdate.length} files...`);
+			
+			for (const file of filesToUpdate) {
+				await this.updateFileEmbedding(file, content);
+			}
+			
+			this.updateTimer = null;
+		}, 2000); // Wait 2 seconds before processing batch
+	}
+
+	/**
+	 * Remove embeddings from cache when file is deleted
+	 * Since we use content-based keys, we need to find and remove all keys containing this filename
+	 */
+	removeFileEmbedding(filePath: string): boolean {
+		this.ensureCacheLoaded();
+		
+		const fileName = path.basename(filePath);
+		const keysToRemove = Object.keys(this.embeddingsCache).filter(key => 
+			key.includes(fileName) && key.startsWith('content_')
+		);
+		
+		if (keysToRemove.length > 0) {
+			keysToRemove.forEach(key => delete this.embeddingsCache[key]);
+			this.saveEmbeddingsCache();
+			console.log(`🗑️ Removed ${keysToRemove.length} embedding cache entries for deleted file: ${fileName}`);
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Handle file rename by updating cache keys
+	 * Since we use content-based keys, we need to find and update all keys containing the old filename
+	 */
+	renameFileEmbedding(oldFilePath: string, newFilePath: string): boolean {
+		this.ensureCacheLoaded();
+		
+		const oldFileName = path.basename(oldFilePath);
+		const newFileName = path.basename(newFilePath);
+		
+		const keysToUpdate = Object.keys(this.embeddingsCache).filter(key => 
+			key.includes(oldFileName) && key.startsWith('content_')
+		);
+		
+		if (keysToUpdate.length > 0) {
+			keysToUpdate.forEach(oldKey => {
+				// Create new key by replacing the filename part
+				const newKey = oldKey.replace(oldFileName, newFileName);
+				
+				// Move the cache entry to the new key
+				this.embeddingsCache[newKey] = this.embeddingsCache[oldKey];
+				delete this.embeddingsCache[oldKey];
+				
+				// Update the modification time to current
+				this.embeddingsCache[newKey].mod_time = this.getFileModTime(newFilePath);
+			});
+			
+			this.saveEmbeddingsCache();
+			console.log(`🔄 Renamed ${keysToUpdate.length} embedding cache entries: ${oldFileName} → ${newFileName}`);
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Rebuild embeddings cache for all markdown files in the directory
+	 */
+	async rebuildEmbeddingsCache(notesDir: string, progressCallback?: (processed: number, total: number, currentFile: string) => void): Promise<boolean> {
+		if (!fs.existsSync(notesDir)) {
+			console.log(`Notes directory does not exist: ${notesDir}`);
+			return false;
+		}
+
+		// Set the notes directory (this will switch to the local cache)
+		if (!this.setNotesDirectory(notesDir)) {
+			console.log(`Failed to set notes directory: ${notesDir}`);
+			return false;
+		}
+
+		console.log(`Starting to rebuild embeddings cache for directory: ${notesDir}`);
+		console.log(`Using local cache file: ${this.cacheFile}`);
+
+		// Clear existing cache
+		this.embeddingsCache = {};
+
+		// Get all markdown files
+		const markdownFiles = this.getAllMarkdownFiles(notesDir);
+
+		if (markdownFiles.length === 0) {
+			console.log("No markdown files found in the directory");
+			return true;
+		}
+
+		console.log(`Found ${markdownFiles.length} markdown files to process`);
+
+		// Process each file
+		let processed = 0;
+		let errors = 0;
+
+		for (const filePath of markdownFiles) {
+			try {
+				// Read file content
+				const content = fs.readFileSync(filePath, 'utf-8');
+
+				if (!content.trim()) {
+					console.log(`Skipping empty file: ${filePath}`);
+					processed++;
+					
+					// Call progress callback if provided
+					if (progressCallback) {
+						progressCallback(processed, markdownFiles.length, path.basename(filePath));
+					}
+					continue;
+				}
+
+				// Get embedding for this file (force update, no auto-save during bulk rebuild)
+				const embedding = await this.getEmbedding(content, filePath, true, false);
+
+				if (embedding) {
+					processed++;
+					console.log(`Processed ${processed}/${markdownFiles.length}: ${path.basename(filePath)}`);
+				} else {
+					errors++;
+					console.log(`Failed to get embedding for: ${filePath}`);
+				}
+				
+				// Call progress callback if provided
+				if (progressCallback) {
+					progressCallback(processed, markdownFiles.length, path.basename(filePath));
+				}
+			} catch (error) {
+				errors++;
+				console.error(`Error processing file ${filePath}: ${error}`);
+				
+				// Call progress callback even for errors
+				if (progressCallback) {
+					progressCallback(processed, markdownFiles.length, `Error: ${path.basename(filePath)}`);
+				}
+				continue;
+			}
+		}
+
+		// Save the rebuilt cache
+		this.saveEmbeddingsCache();
+
+		console.log(`Cache rebuild completed. Processed: ${processed}, Errors: ${errors}, Total cache entries: ${Object.keys(this.embeddingsCache).length}`);
+		return errors === 0;
+	}
+}
