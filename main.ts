@@ -2721,7 +2721,7 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 		// Thinking mode setting
 		new Setting(containerEl)
 			.setName('Enable Thinking Mode')
-			.setDesc('Enable thinking mode for compatible models (e.g., DeepSeek-R1). When enabled, models will show their reasoning process, which will be filtered out from the final response.')
+			.setDesc('Enable thinking mode for compatible models (e.g., DeepSeek-R1). When enabled, models will show their reasoning process, which will be filtered out from the final response. ⚠️ Warning: This will significantly increase response time as the model needs to generate additional reasoning tokens.')
 			.addToggle(toggle => toggle
 				.setValue(this.plugin.settings.enableThinking)
 				.onChange(async (value) => {
