@@ -991,7 +991,7 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 
 	async selectGenerationModelCommand() {
 		try {
-			const models = await this.getAvailableModels();
+			const models = await this.aiService.getAvailableGenerationModels();
 			if (models.length === 0) {
 				new Notice('No models available. Refresh models first or check Ollama connection.');
 				return;
@@ -2249,7 +2249,7 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 			.setDesc('Model to use for text generation tasks (tags, titles, summaries, etc.)');
 
 		// Get available models using the same method as the command
-		this.plugin.getAvailableModels().then(availableModels => {
+		this.plugin.aiService.getAvailableGenerationModels().then(availableModels => {
 			if (availableModels.length > 0) {
 				// Clear any existing controls
 				generationSetting.controlEl.empty();

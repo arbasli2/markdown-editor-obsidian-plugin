@@ -237,6 +237,32 @@ export class AIService {
 	}
 
 	/**
+	 * Get list of available generation models from Ollama (excluding embedding models)
+	 */
+	async getAvailableGenerationModels(): Promise<string[]> {
+		try {
+			const allModels = await this.getAvailableModels();
+			
+			// Filter out models that contain "embed" in their name (case-insensitive)
+			const generationModels = allModels.filter(modelName => {
+				return !modelName.toLowerCase().includes('embed');
+			});
+			
+			// If no generation models found, return all models (fallback)
+			if (generationModels.length === 0) {
+				console.log('No non-embedding models found, returning all models');
+				return allModels;
+			}
+			
+			console.log(`Found ${generationModels.length} generation models out of ${allModels.length} total models`);
+			return generationModels;
+		} catch (error) {
+			console.error(`Error getting available generation models: ${error}`);
+			return [];
+		}
+	}
+
+	/**
 	 * Set the model to use for text generation
 	 */
 	setGenerationModel(modelName: string): void {
