@@ -375,6 +375,14 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			}
 		});
 
+		this.addCommand({
+			id: 'cancel-all-ai-requests',
+			name: 'Cancel All AI Requests',
+			callback: () => {
+				this.cancelAllAIRequests();
+			}
+		});
+
 		// Handle file modifications for auto-embedding updates
 		if (this.settings.autoUpdateEmbeddings) {
 			this.registerEvent(
@@ -882,99 +890,136 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 	}
 
 	async suggestTags(editor?: Editor) {
-		// Show initial notice immediately before any operations
-		const loadingNotice = new Notice(`🏷️ Analyzing content and generating tags using AI...`, 0);
-		
 		try {
 			const contentData = await this.getContentWithFallback('suggest tags');
 			
 			if (!contentData.content) {
-				loadingNotice.hide();
 				new Notice('No content available for tag suggestions');
 				return;
 			}
+
+			// Create request ID and show cancellable loading modal
+			const requestId = 'suggestTags_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+			const loadingModal = new CancellableLoadingModal(
+				this.app, 
+				requestId, 
+				this.aiService, 
+				'🏷️ Analyzing content and generating tags using AI...',
+				() => {
+					new Notice('Tag generation cancelled');
+				}
+			);
+			loadingModal.open();
 
 			try {
 				console.log(`Current AI service model: ${this.aiService.model}`);
 				console.log(`Content preview: ${contentData.content.substring(0, 100)}...`);
 				
-				const tags = await this.aiService.suggestTags(contentData.content);
+				const tags = await this.aiService.suggestTags(contentData.content, requestId);
 				
-				// Hide loading notice
-				loadingNotice.hide();
+				// Close loading modal
+				loadingModal.close();
 				
 				console.log(`Generated tags:`, tags);
 				if (tags.length > 0) {
 					new Notice('✅ Tags generated successfully!');
 					new SuggestionModal(this.app, 'Suggested Tags', tags.join(', '), 'tags', contentData.editor || editor).open();
 				} else {
-					new Notice('❌ No tags suggested');
+					// Check if it was cancelled vs. no results
+					if (this.aiService.isRequestActive(requestId)) {
+						new Notice('❌ No tags suggested');
+					}
+					// If cancelled, the modal already showed the cancellation message
 				}
 			} catch (error) {
+				loadingModal.close();
 				console.error('Error generating tags:', error);
 				new Notice(`❌ Failed to generate tags: ${error}`);
 			}
 		} catch (error) {
-			loadingNotice.hide();
 			console.error('Error in suggestTags method:', error);
 			new Notice(`❌ Error in suggest tags: ${error}`);
 		}
 	}
 
 	async suggestTitle(editor?: Editor) {
-		// Show progress notice immediately before any operations
-		const loadingNotice = new Notice(`💡 Analyzing content and generating title using AI...`, 0);
-		
 		const contentData = await this.getContentWithFallback('suggest title');
 		if (!contentData.content) {
-			loadingNotice.hide();
 			new Notice('No content available for title suggestions');
 			return;
 		}
 
+		// Create request ID and show cancellable loading modal
+		const requestId = 'suggestTitle_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+		const loadingModal = new CancellableLoadingModal(
+			this.app, 
+			requestId, 
+			this.aiService, 
+			'💡 Analyzing content and generating title using AI...',
+			() => {
+				new Notice('Title generation cancelled');
+			}
+		);
+		loadingModal.open();
+
 		try {
-			const title = await this.aiService.suggestTitle(contentData.content);
+			const title = await this.aiService.suggestTitle(contentData.content, requestId);
 			
-			// Hide loading notice
-			loadingNotice.hide();
+			// Close loading modal
+			loadingModal.close();
 			
 			if (title) {
 				new Notice('✅ Title generated successfully!');
 				new SuggestionModal(this.app, 'Suggested Title', title, 'title', contentData.editor || editor).open();
 			} else {
-				new Notice('❌ No title suggested');
+				// Check if it was cancelled vs. no results
+				if (this.aiService.isRequestActive(requestId)) {
+					new Notice('❌ No title suggested');
+				}
 			}
 		} catch (error) {
-			loadingNotice.hide();
+			loadingModal.close();
 			new Notice(`❌ Error suggesting title: ${error}`);
 		}
 	}
 
 	async summarizeContent(editor?: Editor) {
-		// Show progress notice immediately before any operations
-		const loadingNotice = new Notice(`📋 Analyzing content and generating summary using AI...`, 0);
-		
 		const contentData = await this.getContentWithFallback('summarize content');
 		if (!contentData.content) {
-			loadingNotice.hide();
 			new Notice('No content available for summarization');
 			return;
 		}
 
+		// Create request ID and show cancellable loading modal
+		const requestId = 'summarizeContent_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+		const loadingModal = new CancellableLoadingModal(
+			this.app, 
+			requestId, 
+			this.aiService, 
+			'📋 Analyzing content and generating summary using AI...',
+			() => {
+				new Notice('Summarization cancelled');
+			}
+		);
+		loadingModal.open();
+
 		try {
-			const summary = await this.aiService.summarizeContent(contentData.content);
+			const summary = await this.aiService.summarizeContent(contentData.content, requestId);
 			
-			// Hide loading notice
-			loadingNotice.hide();
+			// Close loading modal
+			loadingModal.close();
 			
 			if (summary) {
 				new Notice('✅ Summary generated successfully!');
 				new SuggestionModal(this.app, 'Content Summary', summary, 'summary', contentData.editor || editor).open();
 			} else {
-				new Notice('❌ No summary generated');
+				// Check if it was cancelled vs. no results
+				if (this.aiService.isRequestActive(requestId)) {
+					new Notice('❌ No summary generated');
+				}
 			}
 		} catch (error) {
-			loadingNotice.hide();
+			loadingModal.close();
 			new Notice(`❌ Error summarizing content: ${error}`);
 		}
 	}
@@ -985,7 +1030,6 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 	}
 
 	async polishContentWithStyle(style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard', editor?: Editor) {
-		// Show progress notice immediately before any operations
 		const styleNames = {
 			standard: 'Standard',
 			concise: 'Concise',
@@ -994,51 +1038,77 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			casual: 'Casual'
 		};
 		
-		const loadingNotice = new Notice(`✨ Polishing content (${styleNames[style]} style) using AI...`, 0);
-		
 		const contentData = await this.getContentWithFallback('polish content');
 		if (!contentData.content) {
-			loadingNotice.hide();
 			new Notice('No content available for polishing');
 			return;
 		}
 
+		// Create request ID and show cancellable loading modal
+		const requestId = 'polishContent_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+		const loadingModal = new CancellableLoadingModal(
+			this.app, 
+			requestId, 
+			this.aiService, 
+			`✨ Polishing content (${styleNames[style]} style) using AI...`,
+			() => {
+				new Notice('Content polishing cancelled');
+			}
+		);
+		loadingModal.open();
+
 		try {
-			const polished = await this.aiService.polishContent(contentData.content, style);
+			const polished = await this.aiService.polishContent(contentData.content, style, requestId);
 			
-			// Hide loading notice
-			loadingNotice.hide();
+			// Close loading modal
+			loadingModal.close();
 			
 			if (polished && polished !== contentData.content) {
 				new Notice(`✅ Content polished successfully (${styleNames[style]} style)!`);
 				new SuggestionModal(this.app, `Polished Content (${styleNames[style]})`, polished, 'polish', contentData.editor || editor).open();
 			} else {
-				new Notice('❌ No improvements suggested');
+				// Check if it was cancelled vs. no results
+				if (this.aiService.isRequestActive(requestId)) {
+					new Notice('❌ No improvements suggested');
+				}
 			}
 		} catch (error) {
-			loadingNotice.hide();
+			loadingModal.close();
 			new Notice(`❌ Error polishing content: ${error}`);
 		}
 	}
 
 	async generateNoteTemplate(context?: string) {
-		// Show progress notice immediately before any operations
-		const loadingNotice = new Notice(`📝 Generating note template using AI...`, 0);
+		// Create request ID and show cancellable loading modal
+		const requestId = 'generateNoteTemplate_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+		const loadingModal = new CancellableLoadingModal(
+			this.app, 
+			requestId, 
+			this.aiService, 
+			'📝 Generating note template using AI...',
+			() => {
+				new Notice('Note template generation cancelled');
+			}
+		);
+		loadingModal.open();
 		
 		try {
-			const template = await this.aiService.generateNoteTemplate(context || '');
+			const template = await this.aiService.generateNoteTemplate(context || '', requestId);
 			
-			// Hide loading notice
-			loadingNotice.hide();
+			// Close loading modal
+			loadingModal.close();
 			
 			if (template) {
 				new Notice('✅ Note template generated successfully!');
 				new SuggestionModal(this.app, 'Generated Note Template', template, 'template', null).open();
 			} else {
-				new Notice('❌ No template generated');
+				// Check if it was cancelled vs. no results
+				if (this.aiService.isRequestActive(requestId)) {
+					new Notice('❌ No template generated');
+				}
 			}
 		} catch (error) {
-			loadingNotice.hide();
+			loadingModal.close();
 			new Notice(`❌ Error generating template: ${error}`);
 		}
 	}
@@ -1155,6 +1225,19 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			new Notice(isAvailable ? 'Successfully connected to Ollama!' : 'Could not connect to Ollama. Check URL and server status.');
 		}
 		return isAvailable;
+	}
+
+	/**
+	 * Cancel all active AI requests
+	 */
+	cancelAllAIRequests(): void {
+		const cancelledCount = this.aiService.cancelAllRequests();
+		
+		if (cancelledCount > 0) {
+			new Notice(`🚫 Cancelled ${cancelledCount} active AI request${cancelledCount > 1 ? 's' : ''}`);
+		} else {
+			new Notice('No active AI requests to cancel');
+		}
 	}
 
 	async selectGenerationModelCommand() {
@@ -1376,6 +1459,7 @@ class AIAssistantView extends ItemView {
 	currentModelsEl: HTMLElement | null = null;
 	similarNotesContainer: HTMLElement | null = null;
 	noResultsEl: HTMLElement | null = null;
+	updateActiveRequestsStatus?: () => void;
 	sectionStates: Record<string, boolean> = {
 		analysis: true,
 		discovery: true,
@@ -1704,6 +1788,13 @@ class AIAssistantView extends ItemView {
 		const testConnectionBtn = statusContent.createEl("button", { text: "Test Ollama Connection", cls: "ai-button" });
 		const statusEl = statusContent.createEl("div", { cls: "connection-status" });
 
+		// Add cancel all requests button
+		const cancelAllBtn = statusContent.createEl("button", { 
+			text: "Cancel All AI Requests", 
+			cls: "ai-button ai-button-warning" 
+		});
+		const activeRequestsEl = statusContent.createEl("div", { cls: "active-requests-status" });
+
 		testConnectionBtn.addEventListener("click", async () => {
 			// Show immediate feedback and update status element
 			const isAvailable = await this.plugin.testConnectionWithFeedback(true); // Show notice for immediate feedback
@@ -1711,11 +1802,42 @@ class AIAssistantView extends ItemView {
 			statusEl.className = isAvailable ? "status-success" : "status-error";
 		});
 
+		cancelAllBtn.addEventListener("click", () => {
+			this.plugin.cancelAllAIRequests();
+			this.updateActiveRequestsStatus();
+		});
+
+		// Function to update active requests status
+		const updateActiveRequestsStatus = () => {
+			const activeCount = this.plugin.aiService.getActiveRequestCount();
+			if (activeCount > 0) {
+				activeRequestsEl.setText(`🔄 ${activeCount} active request${activeCount > 1 ? 's' : ''}`);
+				activeRequestsEl.className = "status-active";
+				cancelAllBtn.style.display = "block";
+			} else {
+				activeRequestsEl.setText("✅ No active requests");
+				activeRequestsEl.className = "status-idle";
+				cancelAllBtn.style.display = "none";
+			}
+		};
+
+		// Store reference to update function
+		this.updateActiveRequestsStatus = updateActiveRequestsStatus;
+
+		// Update active requests status periodically
+		const statusInterval = setInterval(() => {
+			updateActiveRequestsStatus();
+		}, 1000);
+
+		// Clean up interval when view is destroyed
+		this.register(() => clearInterval(statusInterval));
+
 		// Initial connection test
 		setTimeout(async () => {
 			const isAvailable = await this.plugin.testConnectionWithFeedback(false);
 			statusEl.setText(isAvailable ? "✅ Connected to Ollama" : "❌ Cannot connect to Ollama");
 			statusEl.className = isAvailable ? "status-success" : "status-error";
+			updateActiveRequestsStatus(); // Initial status update
 		}, 1000);
 	}
 
@@ -1906,6 +2028,85 @@ class AIAssistantView extends ItemView {
 
 	async onClose() {
 		// Nothing to clean up.
+	}
+}
+
+// Modal for showing cancellable loading progress
+class CancellableLoadingModal extends Modal {
+	private requestId: string;
+	private aiService: AIService;
+	private onCancel?: () => void;
+	private statusEl: HTMLElement;
+	private message: string;
+
+	constructor(app: App, requestId: string, aiService: AIService, message: string, onCancel?: () => void) {
+		super(app);
+		this.requestId = requestId;
+		this.aiService = aiService;
+		this.onCancel = onCancel;
+		this.message = message;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: "AI Processing" });
+
+		this.statusEl = contentEl.createEl("div", { cls: "ai-loading-status" });
+		this.statusEl.createEl("div", { text: this.message, cls: "ai-loading-message" });
+		
+		// Add loading animation
+		const loadingEl = this.statusEl.createEl("div", { cls: "ai-loading-spinner" });
+		loadingEl.innerHTML = "⏳ Processing...";
+
+		const buttonContainer = contentEl.createEl("div", { cls: "ai-modal-buttons" });
+
+		const cancelBtn = buttonContainer.createEl("button", { text: "Cancel", cls: "mod-warning" });
+		cancelBtn.addEventListener("click", () => {
+			console.log(`Cancelling request: ${this.requestId}`);
+			
+			// Immediately update UI to show cancellation is in progress
+			this.statusEl.innerHTML = "🚫 Cancelling request... (may complete shortly due to system limitations)";
+			cancelBtn.disabled = true;
+			cancelBtn.textContent = "Cancelling...";
+			
+			// Request cancellation
+			const cancelled = this.aiService.cancelRequest(this.requestId);
+			if (cancelled) {
+				new Notice("Cancellation requested - request may complete shortly");
+				if (this.onCancel) {
+					this.onCancel();
+				}
+				// Close after showing cancellation message
+				setTimeout(() => this.close(), 2000);
+			} else {
+				new Notice("Request could not be cancelled (may have already completed)");
+				// Restore UI if cancellation failed
+				this.statusEl.innerHTML = "⏳ Processing...";
+				cancelBtn.disabled = false;
+				cancelBtn.textContent = "Cancel";
+			}
+		});
+
+		// Auto-close when request completes (check periodically)
+		const checkCompletion = () => {
+			if (!this.aiService.isRequestActive(this.requestId)) {
+				this.close();
+			} else {
+				setTimeout(checkCompletion, 500);
+			}
+		};
+		setTimeout(checkCompletion, 500);
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+
+	updateStatus(message: string) {
+		if (this.statusEl) {
+			this.statusEl.querySelector('.ai-loading-message')?.setText(message);
+		}
 	}
 }
 

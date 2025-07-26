@@ -30,6 +30,7 @@ export class AIService {
 	private updateTimer: NodeJS.Timeout | null;
 	enableThinking: boolean;
 	settings: any; // Will hold plugin settings reference
+	private activeRequests: Map<string, AbortController>; // Track active requests for cancellation
 
 	constructor(baseUrl: string = 'http://localhost:11434') {
 		this.baseUrl = baseUrl;
@@ -42,6 +43,7 @@ export class AIService {
 		this.updateTimer = null;
 		this.enableThinking = true; // Default to true for thinking models
 		this.settings = null; // Will be set by plugin
+		this.activeRequests = new Map(); // Initialize active requests tracker
 	}
 
 	/**
@@ -294,6 +296,58 @@ export class AIService {
 	}
 
 	/**
+	 * Create a cancellable request identifier
+	 */
+	private createRequestId(): string {
+		return 'req_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+	}
+
+	/**
+	 * Cancel an active request by ID
+	 */
+	cancelRequest(requestId: string): boolean {
+		const controller = this.activeRequests.get(requestId);
+		if (controller) {
+			console.log(`🚫 Cancelling request immediately: ${requestId}`);
+			controller.abort();
+			// Don't delete from activeRequests here - let the request handler do cleanup
+			// This allows immediate UI feedback while the HTTP request may still be processing
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Cancel all active requests
+	 */
+	cancelAllRequests(): number {
+		const count = this.activeRequests.size;
+		console.log(`🚫 Cancelling ${count} active requests`);
+		
+		for (const [requestId, controller] of this.activeRequests) {
+			controller.abort();
+		}
+		this.activeRequests.clear();
+		
+		return count;
+	}
+
+	/**
+	 * Get the number of active requests
+	 */
+	getActiveRequestCount(): number {
+		return this.activeRequests.size;
+	}
+
+	/**
+	 * Check if a specific request is still active (not cancelled)
+	 */
+	isRequestActive(requestId: string): boolean {
+		const controller = this.activeRequests.get(requestId);
+		return controller ? !controller.signal.aborted : false;
+	}
+
+	/**
 	 * Get token limit for a specific operation
 	 */
 	private getTokenLimit(operation: 'tagSuggestion' | 'titleSuggestion' | 'summarization' | 'polishing' | 'noteTemplate'): number {
@@ -380,25 +434,32 @@ export class AIService {
 			.filter(content => content.length > 0)
 			.join('\n\n');
 	}
-	async getEmbedding(text: string, filePath?: string, forceUpdate = false, autoSave = true): Promise<number[] | null> {
-		// Ensure cache is loaded
-		this.ensureCacheLoaded();
-
-		const cacheKey = this.createCacheKey(text, filePath);
-
-		// Check cache if not forcing update
-		if (!forceUpdate && this.embeddingsCache[cacheKey]) {
-			const cachedItem = this.embeddingsCache[cacheKey];
-
-			// Since we're now using content-based cache keys, 
-			// if the key exists, the content matches, so we can use the cached embedding
-			console.log(`Using cached embedding for content hash: ${cacheKey.substring(0, 20)}...`);
-			return cachedItem.embedding;
-		}
-
-		// Get new embedding from Ollama
+	async getEmbedding(text: string, filePath?: string, forceUpdate = false, autoSave = true, requestId?: string): Promise<number[] | null> {
+		// Create request ID if not provided
+		const reqId = requestId || this.createRequestId();
+		const controller = new AbortController();
+		
 		try {
-			console.log(`Getting new embedding for ${cacheKey}`);
+			// Register the request for cancellation
+			this.activeRequests.set(reqId, controller);
+			
+			// Ensure cache is loaded
+			this.ensureCacheLoaded();
+
+			const cacheKey = this.createCacheKey(text, filePath);
+
+			// Check cache if not forcing update
+			if (!forceUpdate && this.embeddingsCache[cacheKey]) {
+				const cachedItem = this.embeddingsCache[cacheKey];
+
+				// Since we're now using content-based cache keys, 
+				// if the key exists, the content matches, so we can use the cached embedding
+				console.log(`Using cached embedding for content hash: ${cacheKey.substring(0, 20)}...`);
+				return cachedItem.embedding;
+			}
+
+			// Get new embedding from Ollama
+			console.log(`Getting new embedding for ${cacheKey} with request ID: ${reqId}`);
 			
 			// Create deterministic seed from text content
 			const crypto = require('crypto');
@@ -412,6 +473,11 @@ export class AIService {
 				}
 			};
 			
+			// Check if request was cancelled before making the call
+			if (controller.signal.aborted) {
+				throw new Error('Request was cancelled');
+			}
+			
 			const response = await requestUrl({
 				url: `${this.baseUrl}/api/embeddings`,
 				method: 'POST',
@@ -420,6 +486,11 @@ export class AIService {
 				},
 				body: JSON.stringify(requestBody)
 			});
+
+			// Check if request was cancelled after the call
+			if (controller.signal.aborted) {
+				throw new Error('Request was cancelled');
+			}
 
 			if (response.status === 200) {
 				const data = response.json;
@@ -445,11 +516,21 @@ export class AIService {
 			}
 		} catch (error) {
 			console.error(`Error getting embedding from Ollama: ${error}`);
+			
+			// Check if this was a cancellation
+			if (error.message === 'Request was cancelled' || controller.signal.aborted) {
+				console.log(`🚫 Embedding request ${reqId} was cancelled`);
+				return null;
+			}
+			
 			return null;
+		} finally {
+			// Always clean up the request registration
+			this.activeRequests.delete(reqId);
 		}
 
 		return null;
-	}
+		}
 
 	/**
 	 * Calculate cosine similarity between two vectors
@@ -590,16 +671,29 @@ export class AIService {
 	/**
 	 * Generate text using Ollama
 	 */
-	async generateText(prompt: string, temperature = 0.7, maxTokens: number | undefined = 500): Promise<string> {
+	async generateText(prompt: string, temperature = 0.7, maxTokens: number | undefined = 500, requestId?: string): Promise<string> {
+		// Create request ID if not provided
+		const reqId = requestId || this.createRequestId();
+		const controller = new AbortController();
+		
 		try {
+			// Register the request for cancellation
+			this.activeRequests.set(reqId, controller);
+			
 			// Validate that we have a model set
 			if (!this.model || this.model.trim() === '') {
 				console.error('AIService - No generation model set!');
 				return 'Error: No generation model configured. Please select a model in the plugin settings.';
 			}
 			
+			// Check for immediate cancellation
+			if (controller.signal.aborted) {
+				console.log(`🚫 Request ${reqId} was cancelled before starting`);
+				return 'Request was cancelled by user.';
+			}
+			
 			const apiUrl = `${this.baseUrl}/api/generate`;
-			console.log(`AIService - Calling Ollama with:`);
+			console.log(`AIService - Calling Ollama with request ID: ${reqId}`);
 			console.log(`  - Base URL: ${this.baseUrl}`);
 			console.log(`  - Full API URL: ${apiUrl}`);
 			console.log(`  - Model: ${this.model}`);
@@ -626,7 +720,21 @@ export class AIService {
 				requestBody.think = this.enableThinking;
 			}
 			
-			const response = await requestUrl({
+			// Create a promise that rejects if cancelled during the request
+			const cancelPromise = new Promise<never>((_, reject) => {
+				const checkCancellation = () => {
+					if (controller.signal.aborted) {
+						reject(new Error('Request was cancelled'));
+						return;
+					}
+					// Check every 100ms during the request
+					setTimeout(checkCancellation, 100);
+				};
+				checkCancellation();
+			});
+			
+			// Race the actual request against the cancellation check
+			const requestPromise = requestUrl({
 				url: apiUrl,
 				method: 'POST',
 				headers: {
@@ -634,6 +742,14 @@ export class AIService {
 				},
 				body: JSON.stringify(requestBody)
 			});
+			
+			const response = await Promise.race([requestPromise, cancelPromise]);
+
+			// Final cancellation check after response
+			if (controller.signal.aborted) {
+				console.log(`🚫 Request ${reqId} was cancelled after response received`);
+				return 'Request was cancelled by user.';
+			}
 
 			if (response.status === 200) {
 				const data = response.json;
@@ -676,6 +792,13 @@ export class AIService {
 			}
 		} catch (error) {
 			console.error(`Error connecting to Ollama:`, error);
+			
+			// Check if this was a cancellation
+			if (error.message === 'Request was cancelled' || controller.signal.aborted) {
+				console.log(`🚫 Request ${reqId} was cancelled during processing`);
+				return 'Request was cancelled by user.';
+			}
+			
 			if (error.toString().includes('500')) {
 				return `Error: Model '${this.model}' failed (HTTP 500). This model may be corrupted or incompatible. Try selecting a different model like 'phi4-mini' or 'qwen3:4b'.`;
 			} else if (error.toString().includes('404')) {
@@ -684,6 +807,9 @@ export class AIService {
 				return `Error: Cannot connect to Ollama. Please ensure Ollama is running on ${this.baseUrl}`;
 			}
 			return `Error connecting to Ollama: ${error}. Check your connection and model selection.`;
+		} finally {
+			// Always clean up the request registration
+			this.activeRequests.delete(reqId);
 		}
 	}
 
@@ -691,12 +817,19 @@ export class AIService {
 	 * Generate text using Ollama with detailed thinking information
 	 * Returns both the response and thinking content separately
 	 */
-	async generateTextWithThinking(prompt: string, temperature = 0.7, maxTokens: number | undefined = 500): Promise<{
+	async generateTextWithThinking(prompt: string, temperature = 0.7, maxTokens: number | undefined = 500, requestId?: string): Promise<{
 		response: string;
 		thinking: string;
 		hasThinking: boolean;
 	}> {
+		// Create request ID if not provided
+		const reqId = requestId || this.createRequestId();
+		const controller = new AbortController();
+		
 		try {
+			// Register the request for cancellation
+			this.activeRequests.set(reqId, controller);
+			
 			// Validate that we have a model set
 			if (!this.model || this.model.trim() === '') {
 				console.error('AIService - No generation model set!');
@@ -708,7 +841,7 @@ export class AIService {
 			}
 			
 			const apiUrl = `${this.baseUrl}/api/generate`;
-			console.log(`AIService - Calling Ollama with thinking details:`);
+			console.log(`AIService - Calling Ollama with thinking details and request ID: ${reqId}`);
 			console.log(`  - Model: ${this.model}`);
 			console.log(`  - Thinking mode: ${this.enableThinking}`);
 			console.log(`  - Max tokens: ${maxTokens || 'unlimited'}`);
@@ -732,6 +865,11 @@ export class AIService {
 				requestBody.think = this.enableThinking;
 			}
 			
+			// Check if request was cancelled before making the call
+			if (controller.signal.aborted) {
+				throw new Error('Request was cancelled');
+			}
+			
 			const response = await requestUrl({
 				url: apiUrl,
 				method: 'POST',
@@ -740,6 +878,11 @@ export class AIService {
 				},
 				body: JSON.stringify(requestBody)
 			});
+
+			// Check if request was cancelled after the call
+			if (controller.signal.aborted) {
+				throw new Error('Request was cancelled');
+			}
 
 			if (response.status === 200) {
 				const data = response.json;
@@ -784,18 +927,32 @@ export class AIService {
 			}
 		} catch (error) {
 			console.error(`Error connecting to Ollama:`, error);
+			
+			// Check if this was a cancellation
+			if (error.message === 'Request was cancelled' || controller.signal.aborted) {
+				console.log(`🚫 Request ${reqId} was cancelled`);
+				return {
+					response: 'Request was cancelled by user.',
+					thinking: '',
+					hasThinking: false
+				};
+			}
+			
 			return {
 				response: `Error connecting to Ollama: ${error}. Check your connection and model selection.`,
 				thinking: '',
 				hasThinking: false
 			};
+		} finally {
+			// Always clean up the request registration
+			this.activeRequests.delete(reqId);
 		}
 	}
 
 	/**
 	 * Suggest tags for the content
 	 */
-	async suggestTags(content: string): Promise<string[]> {
+	async suggestTags(content: string, requestId?: string): Promise<string[]> {
 		console.log(`suggestTags called with content length: ${content.length}`);
 		
 		// For thinking models, use a more direct prompt to avoid cutoff
@@ -813,8 +970,14 @@ ${content.substring(0, 2000)}`;
 		console.log(`Calling generateText with prompt length: ${prompt.length}`);
 		// Use configurable token limits from settings
 		const maxTokens = this.getTokenLimit('tagSuggestion');
-		const result = await this.generateText(prompt, 0.5, maxTokens);
+		const result = await this.generateText(prompt, 0.5, maxTokens, requestId);
 		console.log(`generateText result:`, result);
+		
+		// Check if request was cancelled
+		if (result === 'Request was cancelled by user.') {
+			console.log('suggestTags was cancelled');
+			return [];
+		}
 		
 		if (result && !result.startsWith("Error")) {
 			// Parse the tags from the response
@@ -833,7 +996,7 @@ ${content.substring(0, 2000)}`;
 	/**
 	 * Suggest a title for the content
 	 */
-	async suggestTitle(content: string): Promise<string> {
+	async suggestTitle(content: string, requestId?: string): Promise<string> {
 		const prompt = `Please suggest a concise and descriptive title for this markdown note content.
 Return only the title, without quotation marks or additional explanation.
 
@@ -842,7 +1005,14 @@ ${content.substring(0, 2000)}`;
 
 		// Use configurable token limits from settings
 		const maxTokens = this.getTokenLimit('titleSuggestion');
-		const result = await this.generateText(prompt, 0.5, maxTokens);
+		const result = await this.generateText(prompt, 0.5, maxTokens, requestId);
+		
+		// Check if request was cancelled
+		if (result === 'Request was cancelled by user.') {
+			console.log('suggestTitle was cancelled');
+			return "";
+		}
+		
 		if (result && !result.startsWith("Error")) {
 			return result.trim().replace(/^["']|["']$/g, '');
 		}
@@ -852,7 +1022,7 @@ ${content.substring(0, 2000)}`;
 	/**
 	 * Summarize content
 	 */
-	async summarizeContent(content: string): Promise<string> {
+	async summarizeContent(content: string, requestId?: string): Promise<string> {
 		const prompt = `Please create a concise summary of this markdown note content.
 Keep it to 2-3 sentences that capture the main points.
 
@@ -861,7 +1031,14 @@ ${content.substring(0, 4000)}`;
 
 		// Use configurable token limits from settings
 		const maxTokens = this.getTokenLimit('summarization');
-		const result = await this.generateText(prompt, 0.5, maxTokens);
+		const result = await this.generateText(prompt, 0.5, maxTokens, requestId);
+		
+		// Check if request was cancelled
+		if (result === 'Request was cancelled by user.') {
+			console.log('summarizeContent was cancelled');
+			return "";
+		}
+		
 		if (result && !result.startsWith("Error")) {
 			return result.trim();
 		}
@@ -871,7 +1048,7 @@ ${content.substring(0, 4000)}`;
 	/**
 	 * Polish and improve content with different styling options
 	 */
-	async polishContent(content: string, style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard'): Promise<string> {
+	async polishContent(content: string, style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard', requestId?: string): Promise<string> {
 		const stylePrompts = {
 			concise: "Make the content concise and to the point while preserving all key information.",
 			detailed: "Expand on the content to make it more detailed and comprehensive.",
@@ -890,7 +1067,14 @@ ${content}`;
 
 		// Use configurable token limits from settings
 		const maxTokens = this.getTokenLimit('polishing');
-		const result = await this.generateText(prompt, 0.3, maxTokens);
+		const result = await this.generateText(prompt, 0.3, maxTokens, requestId);
+		
+		// Check if request was cancelled
+		if (result === 'Request was cancelled by user.') {
+			console.log('polishContent was cancelled');
+			return "";
+		}
+		
 		if (result && !result.startsWith("Error")) {
 			return result.trim();
 		}
@@ -900,7 +1084,7 @@ ${content}`;
 	/**
 	 * Generate a note template
 	 */
-	async generateNoteTemplate(context = ""): Promise<string> {
+	async generateNoteTemplate(context = "", requestId?: string): Promise<string> {
 		const prompt = `Please create a markdown note template for a new note.
 ${context ? `The context or topic is: ${context}` : "Make it a general-purpose note template."}
 Include appropriate sections, headings, and placeholders.
@@ -908,7 +1092,14 @@ Use proper markdown formatting.`;
 
 		// Use configurable token limits from settings
 		const maxTokens = this.getTokenLimit('noteTemplate');
-		const result = await this.generateText(prompt, 0.7, maxTokens);
+		const result = await this.generateText(prompt, 0.7, maxTokens, requestId);
+		
+		// Check if request was cancelled
+		if (result === 'Request was cancelled by user.') {
+			console.log('generateNoteTemplate was cancelled');
+			return "# New Note\n\n## Summary\n\n_Add a brief summary here_\n\n## Details\n\n_Add details here_\n\n## Next Steps\n\n- [ ] First task\n- [ ] Second task";
+		}
+		
 		if (result && !result.startsWith("Error")) {
 			return result;
 		}

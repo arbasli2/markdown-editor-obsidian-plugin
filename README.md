@@ -19,6 +19,8 @@ An Obsidian plugin that brings AI-powered features to your markdown editing expe
 - **Smart Button States**: Buttons show loading states and disable during processing
 - **Detailed Progress Notices**: Enhanced notifications with progress bars for cache rebuilding
 - **Emoji-enhanced Feedback**: Clear visual indicators for different operation states
+- **Request Cancellation**: Cancel slow AI operations with dedicated cancel buttons and modals
+- **Active Request Monitoring**: Track and manage multiple concurrent AI requests
 
 ## Prerequisites
 
@@ -212,6 +214,22 @@ ollama pull mxbai-embed-large
 - `AI Markdown Assistant: Refresh Available Models`
 - `AI Markdown Assistant: Select Generation Model`
 - `AI Markdown Assistant: Select Embedding Model`
+- `AI Markdown Assistant: Cancel All AI Requests`
+
+### Request Cancellation
+
+All AI operations can be cancelled if they're taking too long:
+
+#### Individual Request Cancellation
+- Each AI operation shows a modal with a "Cancel" button
+- Click "Cancel" to immediately abort the current request
+- Modal automatically closes when operation completes
+
+#### Cancel All Requests
+- Use the "Cancel All AI Requests" command from the palette
+- Or use the "Cancel All" button in the AI Assistant sidebar
+- Cancels all currently active AI operations at once
+- Real-time status display shows active request count
 
 ### Similar Notes Feature
 

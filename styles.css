@@ -42,6 +42,109 @@
 	}
 }
 
+/* Cancellable Loading Modal Styles */
+.ai-loading-status {
+	display: flex;
+	flex-direction: column;
+	gap: 15px;
+	align-items: center;
+	padding: 20px;
+	min-width: 350px;
+}
+
+.ai-loading-message {
+	font-size: 16px;
+	font-weight: 500;
+	color: var(--text-normal);
+	text-align: center;
+}
+
+.ai-loading-spinner {
+	font-size: 18px;
+	color: var(--text-accent);
+	animation: ai-loading-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes ai-loading-pulse {
+	0%, 100% {
+		opacity: 1;
+		transform: scale(1);
+	}
+	50% {
+		opacity: 0.6;
+		transform: scale(1.05);
+	}
+}
+
+.ai-modal-buttons {
+	display: flex;
+	gap: 10px;
+	justify-content: center;
+	margin-top: 15px;
+}
+
+/* Warning button style for cancel actions */
+.ai-button-warning {
+	background-color: var(--color-red) !important;
+	color: white !important;
+}
+
+.ai-button-warning:hover {
+	background-color: var(--color-red-hover) !important;
+}
+
+.ai-button-warning:disabled {
+	opacity: 0.6 !important;
+	cursor: not-allowed !important;
+	background-color: var(--color-red) !important;
+}
+
+/* Cancelling state styles */
+.status-cancelling {
+	background-color: var(--background-modifier-error-hover) !important;
+	color: var(--text-error) !important;
+	border: 1px solid var(--background-modifier-error) !important;
+	animation: cancel-pulse 1s ease-in-out infinite;
+}
+
+@keyframes cancel-pulse {
+	0%, 100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.7;
+	}
+}
+
+/* Active requests status styles */
+.active-requests-status {
+	margin: 10px 0;
+	padding: 8px;
+	border-radius: 4px;
+	font-size: 12px;
+	text-align: center;
+}
+
+.status-active {
+	background-color: var(--color-orange-bg);
+	color: var(--color-orange);
+	border: 1px solid var(--color-orange-border);
+}
+
+.status-idle {
+	background-color: var(--color-green-bg);
+	color: var(--color-green);
+	border: 1px solid var(--color-green-border);
+}
+
+.status-success {
+	color: var(--color-green);
+}
+
+.status-error {
+	color: var(--color-red);
+}
+
 /* AI Markdown Assistant Plugin Styles */
 
 .ai-section {
