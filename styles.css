@@ -145,6 +145,189 @@
 	color: var(--color-red);
 }
 
+/* AI Modal Width and Container Fixes */
+
+/* Fix modal containers to prevent horizontal scrollbars */
+.modal-container:has(.ai-loading-status),
+.modal-container:has(.ai-suggestion),
+.modal-container:has(.text-input-area),
+.modal-container:has(.ai-modal-buttons),
+.modal-container:has(.text-buffer-section) {
+	width: 85vw !important;
+	max-width: 800px !important;
+	left: 50% !important;
+	transform: translateX(-50%) !important;
+}
+
+/* Ensure modal content fits properly */
+.modal:has(.ai-loading-status) .modal-content,
+.modal:has(.ai-suggestion) .modal-content,
+.modal:has(.text-input-area) .modal-content,
+.modal:has(.ai-modal-buttons) .modal-content,
+.modal:has(.text-buffer-section) .modal-content {
+	width: 100% !important;
+	max-width: none !important;
+	padding: 20px !important;
+	margin: 0 !important;
+	overflow-x: hidden !important;
+	box-sizing: border-box !important;
+}
+
+/* Prevent all modal children from exceeding container width */
+.modal-content:has(.ai-loading-status) *,
+.modal-content:has(.ai-suggestion) *,
+.modal-content:has(.text-input-area) *,
+.modal-content:has(.ai-modal-buttons) *,
+.modal-content:has(.text-buffer-section) * {
+	max-width: 100% !important;
+	box-sizing: border-box !important;
+}
+
+/* Fix text areas and inputs to not overflow */
+.text-input-area,
+.ai-suggestion pre {
+	width: 100% !important;
+	max-width: 100% !important;
+	overflow-x: auto !important;
+	word-wrap: break-word !important;
+	white-space: pre-wrap !important;
+	box-sizing: border-box !important;
+}
+
+/* Fix buffer sections and list containers */
+.text-buffer-section,
+.buffer-list {
+	width: 100% !important;
+	max-width: 100% !important;
+	overflow-x: hidden !important;
+	box-sizing: border-box !important;
+}
+
+/* Ensure buttons don't cause overflow */
+.ai-modal-buttons {
+	display: flex !important;
+	flex-wrap: wrap !important;
+	gap: 10px !important;
+	max-width: 100% !important;
+	box-sizing: border-box !important;
+}
+
+.ai-modal-buttons button {
+	flex: 1 1 auto !important;
+	min-width: 80px !important;
+	max-width: none !important;
+	box-sizing: border-box !important;
+}
+
+/* Global AI modal container fix - catches all AI modals regardless of content */
+.modal-container:has([class*="ai-"]) {
+	width: 85vw !important;
+	max-width: 800px !important;
+	left: 50% !important;
+	transform: translateX(-50%) !important;
+}
+
+.modal:has([class*="ai-"]) {
+	width: 100% !important;
+	max-width: none !important;
+}
+
+.modal:has([class*="ai-"]) .modal-content {
+	width: 100% !important;
+	max-width: none !important;
+	padding: 20px !important;
+	margin: 0 !important;
+	overflow-x: hidden !important;
+	box-sizing: border-box !important;
+}
+
+/* Force all elements within AI modals to respect container width */
+.modal-content:has([class*="ai-"]) * {
+	max-width: 100% !important;
+	box-sizing: border-box !important;
+}
+
+/* Override StreamingModal inline styles that cause overflow */
+.ai-streaming-modal {
+	width: 100% !important;
+	max-width: 100% !important;
+	min-width: auto !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	box-sizing: border-box !important;
+}
+
+/* Fix streaming content area */
+.ai-streaming-content {
+	min-height: 200px !important;
+	max-height: 400px !important;
+	overflow-y: auto !important;
+	overflow-x: hidden !important;
+	padding: 15px !important;
+	background: var(--background-secondary) !important;
+	border-radius: 8px !important;
+	margin-bottom: 15px !important;
+	font-family: var(--font-monospace) !important;
+	font-size: 14px !important;
+	line-height: 1.5 !important;
+	white-space: pre-wrap !important;
+	word-wrap: break-word !important;
+	word-break: break-word !important;
+	width: 100% !important;
+	max-width: 100% !important;
+	box-sizing: border-box !important;
+}
+
+/* Fix streaming text to not overflow */
+.ai-streaming-text {
+	width: 100% !important;
+	max-width: 100% !important;
+	white-space: pre-wrap !important;
+	word-wrap: break-word !important;
+	word-break: break-word !important;
+	overflow-wrap: break-word !important;
+	box-sizing: border-box !important;
+	hyphens: auto !important;
+}
+
+/* Handle very long strings like tags that might not have spaces */
+.ai-streaming-text,
+.ai-streaming-content * {
+	word-break: break-all !important;
+	overflow-wrap: anywhere !important;
+}
+
+/* Fix streaming header */
+.ai-streaming-header {
+	display: flex !important;
+	justify-content: space-between !important;
+	align-items: center !important;
+	margin-bottom: 15px !important;
+	padding-bottom: 10px !important;
+	border-bottom: 1px solid var(--background-modifier-border) !important;
+	width: 100% !important;
+	max-width: 100% !important;
+	box-sizing: border-box !important;
+	flex-wrap: wrap !important;
+}
+
+/* Ensure modal container for streaming modals is properly sized */
+.modal-container:has(.ai-streaming-modal) {
+	width: 85vw !important;
+	max-width: 800px !important;
+	left: 50% !important;
+	transform: translateX(-50%) !important;
+}
+
+.modal:has(.ai-streaming-modal) .modal-content {
+	width: 100% !important;
+	max-width: none !important;
+	padding: 20px !important;
+	margin: 0 !important;
+	overflow-x: hidden !important;
+	box-sizing: border-box !important;
+}
+
 /* AI Markdown Assistant Plugin Styles */
 
 .ai-section {
@@ -263,6 +446,10 @@
 	border-radius: 5px;
 	max-height: 300px;
 	overflow-y: auto;
+	overflow-x: hidden;
+	width: 100%;
+	max-width: 100%;
+	box-sizing: border-box;
 }
 
 .ai-suggestion pre {
@@ -382,6 +569,8 @@
 	color: var(--text-normal);
 	font-family: var(--font-family-editor);
 	resize: vertical;
+	box-sizing: border-box;
+	max-width: 100%;
 }
 
 .text-input-area:focus {
@@ -471,9 +660,13 @@
 .model-list {
 	max-height: 300px;
 	overflow-y: auto;
+	overflow-x: hidden;
 	margin: 15px 0;
 	border: 1px solid var(--background-modifier-border);
 	border-radius: 5px;
+	width: 100%;
+	max-width: 100%;
+	box-sizing: border-box;
 }
 
 .model-item {
@@ -575,6 +768,10 @@
 .buffer-list {
 	background: var(--background-primary);
 	border-radius: 4px;
+	width: 100%;
+	max-width: 100%;
+	box-sizing: border-box;
+	overflow-x: hidden;
 }
 
 .buffer-item {

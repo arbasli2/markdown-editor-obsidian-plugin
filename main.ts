@@ -2554,32 +2554,12 @@ class StreamingModal extends Modal {
 		const style = document.createElement('style');
 		style.textContent = `
 			.ai-streaming-modal {
-				width: 90vw;
-				max-width: 1200px;
-				min-width: 800px;
-			}
-			
-			/* Responsive design for smaller screens */
-			@media (max-width: 900px) {
-				.ai-streaming-modal {
-					width: 95vw;
-					min-width: 700px;
-				}
-			}
-			
-			@media (max-width: 750px) {
-				.ai-streaming-modal {
-					width: 98vw;
-					min-width: 600px;
-				}
-			}
-			
-			@media (max-width: 650px) {
-				.ai-streaming-modal {
-					width: 100vw;
-					min-width: 400px;
-					margin: 0;
-				}
+				width: 100%;
+				max-width: 100%;
+				min-width: auto;
+				margin: 0;
+				padding: 0;
+				box-sizing: border-box;
 			}
 			
 			.ai-streaming-header {
@@ -2589,6 +2569,10 @@ class StreamingModal extends Modal {
 				margin-bottom: 15px;
 				padding-bottom: 10px;
 				border-bottom: 1px solid var(--background-modifier-border);
+				width: 100%;
+				max-width: 100%;
+				box-sizing: border-box;
+				flex-wrap: wrap;
 			}
 			.ai-streaming-status {
 				font-size: 12px;
@@ -2620,6 +2604,18 @@ class StreamingModal extends Modal {
 				white-space: pre-wrap;
 				word-wrap: break-word;
 				word-break: break-word;
+				width: 100%;
+				max-width: 100%;
+				box-sizing: border-box;
+			}
+			.ai-streaming-text {
+				width: 100%;
+				max-width: 100%;
+				white-space: pre-wrap;
+				word-wrap: break-word;
+				word-break: break-word;
+				overflow-wrap: break-word;
+				box-sizing: border-box;
 			}
 			.ai-streaming-placeholder {
 				color: var(--text-muted);
