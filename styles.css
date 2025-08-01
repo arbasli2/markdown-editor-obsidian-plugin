@@ -815,3 +815,20 @@
 .ai-button-small:active {
 	background: var(--interactive-active);
 }
+
+/* Chat Token Statistics Styles */
+.ai-token-stats {
+	font-size: 0.75em;
+	color: var(--text-muted);
+	margin-top: 8px;
+	padding: 4px 8px;
+	background: var(--background-modifier-border);
+	border-radius: 4px;
+	font-family: var(--font-monospace);
+	opacity: 0.8;
+	display: inline-block;
+}
+
+.ai-chat-message.assistant .ai-token-stats {
+	background: var(--background-modifier-hover);
+}

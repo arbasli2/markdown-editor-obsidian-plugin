@@ -924,7 +924,7 @@ export class AIService {
 		maxTokens: number | undefined = 500, 
 		requestId?: string, 
 		systemPrompt?: string,
-		onChunk?: (chunk: string, fullText: string) => void
+		onChunk?: (chunk: string, fullText: string, metadata?: any) => void
 	): Promise<string> {
 		// Create request ID if not provided
 		const reqId = requestId || this.createRequestId();
@@ -1019,6 +1019,7 @@ export class AIService {
 			let chunkBuffer = ''; // Buffer for batching small chunks
 			const batchSize = this.settings?.streamingBatchSize || 5; // Configurable batch size
 			let chunkCount = 0;
+			let responseMetadata: any = null; // Store final response metadata
 
 			try {
 				while (true) {
@@ -1042,9 +1043,9 @@ export class AIService {
 								console.warn('Failed to parse final buffered line:', buffer);
 							}
 						}
-						// Send final batched chunk
+						// Send final batched chunk with metadata
 						if (chunkBuffer && onChunk) {
-							onChunk(chunkBuffer, fullText);
+							onChunk(chunkBuffer, fullText, responseMetadata);
 						}
 						break;
 					}
@@ -1062,6 +1063,36 @@ export class AIService {
 						
 						try {
 							const data = JSON.parse(line);
+							
+							// Capture response metadata when streaming is complete
+							if (data.done) {
+								responseMetadata = {
+									eval_count: data.eval_count || 0,
+									eval_duration: data.eval_duration || 0,
+									prompt_eval_count: data.prompt_eval_count || 0,
+									prompt_eval_duration: data.prompt_eval_duration || 0,
+									total_duration: data.total_duration || 0,
+									load_duration: data.load_duration || 0
+								};
+								
+								// Calculate token statistics
+								const evalTokensPerSec = responseMetadata.eval_count > 0 && responseMetadata.eval_duration > 0 
+									? Math.round((responseMetadata.eval_count / responseMetadata.eval_duration) * 1_000_000_000) 
+									: 0;
+								const promptTokensPerSec = responseMetadata.prompt_eval_count > 0 && responseMetadata.prompt_eval_duration > 0
+									? Math.round((responseMetadata.prompt_eval_count / responseMetadata.prompt_eval_duration) * 1_000_000_000)
+									: 0;
+								
+								responseMetadata.tokenStats = {
+									outputTokens: responseMetadata.eval_count || 0,
+									inputTokens: responseMetadata.prompt_eval_count || 0,
+									tokensPerSecond: evalTokensPerSec,
+									promptTokensPerSecond: promptTokensPerSec,
+									totalDuration: Math.round((responseMetadata.total_duration || 0) / 1_000_000), // Convert to ms
+									loadDuration: Math.round((responseMetadata.load_duration || 0) / 1_000_000) // Convert to ms
+								};
+							}
+							
 							if (data.response) {
 								fullText += data.response;
 								chunkBuffer += data.response;
@@ -1070,17 +1101,20 @@ export class AIService {
 								// Batch chunks for better UI performance
 								if (chunkCount % batchSize === 0 || data.done) {
 									if (onChunk && chunkBuffer) {
-										onChunk(chunkBuffer, fullText);
+										onChunk(chunkBuffer, fullText, responseMetadata);
 									}
 									chunkBuffer = '';
 								}
 							}
 							
-							// Check if streaming is complete
+							// Check if streaming is complete and send final metadata
 							if (data.done) {
-								// Send any remaining batched content
+								// Send any remaining batched content with final metadata
 								if (chunkBuffer && onChunk) {
-									onChunk(chunkBuffer, fullText);
+									onChunk(chunkBuffer, fullText, responseMetadata);
+								} else if (onChunk && responseMetadata && responseMetadata.tokenStats) {
+									// Send empty chunk with final metadata if no remaining content
+									onChunk('', fullText, responseMetadata);
 								}
 								return;
 							}
@@ -1101,8 +1135,26 @@ export class AIService {
 			}
 
 			const totalTime = Date.now() - startTime;
-			const tokensPerSecond = fullText.length > 0 ? Math.round((fullText.length / totalTime) * 1000) : 0;
-			console.log(`Streaming completed in ${totalTime}ms (~${tokensPerSecond} chars/sec)`);
+			const charPerSecond = fullText.length > 0 ? Math.round((fullText.length / totalTime) * 1000) : 0;
+
+			// Always send final metadata to callback, even if we only have timing data
+			if (onChunk && fullText.length > 0) {
+				if (responseMetadata && responseMetadata.tokenStats) {
+					onChunk('', fullText, responseMetadata);
+				} else {
+					// Fallback: create basic stats from timing if no token data available
+					const fallbackStats = {
+						tokenStats: {
+							outputTokens: 0,
+							inputTokens: 0,
+							tokensPerSecond: 0,
+							totalDuration: totalTime,
+							charPerSecond: charPerSecond
+						}
+					};
+					onChunk('', fullText, fallbackStats);
+				}
+			}
 
 			// Process thinking content if enabled
 			if (this.enableThinking && fullText) {
@@ -1355,7 +1407,7 @@ do not bring anything in your response about content out side of the <START-TEXT
 		return [];
 	}
 
-	async suggestTagsStreaming(content: string, requestId?: string, onChunk?: (chunk: string, fullText: string) => void): Promise<string[]> {
+	async suggestTagsStreaming(content: string, requestId?: string, onChunk?: (chunk: string, fullText: string, metadata?: any) => void): Promise<string[]> {
 		console.log(`suggestTagsStreaming called with content length: ${content.length}`);
 		
 		// Generic librarian system prompt
@@ -1426,7 +1478,7 @@ do not bring anything in your response about content out side of the <START-TEXT
 		return "";
 	}
 
-	async suggestTitleStreaming(content: string, requestId?: string, onChunk?: (chunk: string, fullText: string) => void): Promise<string> {
+	async suggestTitleStreaming(content: string, requestId?: string, onChunk?: (chunk: string, fullText: string, metadata?: any) => void): Promise<string> {
 		// Generic librarian system prompt
 		const systemPrompt = this.getGenericSystemPrompt();
 
@@ -1485,7 +1537,7 @@ do not bring anything in your summary about content out side of the <START-TEXT>
 		return "";
 	}
 
-	async summarizeContentStreaming(content: string, requestId?: string, onChunk?: (chunk: string, fullText: string) => void): Promise<string> {
+	async summarizeContentStreaming(content: string, requestId?: string, onChunk?: (chunk: string, fullText: string, metadata?: any) => void): Promise<string> {
 		// Generic librarian system prompt
 		const systemPrompt = this.getGenericSystemPrompt();
 
@@ -1554,7 +1606,7 @@ do not bring anything in your response about content out side of the <START-TEXT
 		return "";
 	}
 
-	async polishContentStreaming(content: string, style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard', requestId?: string, onChunk?: (chunk: string, fullText: string) => void): Promise<string> {
+	async polishContentStreaming(content: string, style: 'concise' | 'detailed' | 'technical' | 'casual' | 'standard' = 'standard', requestId?: string, onChunk?: (chunk: string, fullText: string, metadata?: any) => void): Promise<string> {
 		const stylePrompts = {
 			concise: "Make the content concise and to the point while preserving all key information.",
 			detailed: "Expand on the content to make it more detailed and comprehensive.",

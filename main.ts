@@ -3159,6 +3159,13 @@ class AIChatModal extends Modal {
 			role: 'user' | 'assistant';
 			content: string;
 			timestamp: number;
+			metadata?: {
+				outputTokens?: number;
+				inputTokens?: number;
+				tokensPerSecond?: number;
+				totalDuration?: number;
+				charPerSecond?: number;
+			};
 		}>;
 	};
 
@@ -3190,6 +3197,13 @@ class AIChatModal extends Modal {
 				role: 'user' | 'assistant';
 				content: string;
 				timestamp: number;
+				metadata?: {
+					outputTokens?: number;
+					inputTokens?: number;
+					tokensPerSecond?: number;
+					totalDuration?: number;
+					charPerSecond?: number;
+				};
 			}>
 		};
 
@@ -3676,6 +3690,29 @@ class AIChatModal extends Modal {
 			
 			const content = messageEl.createEl('div', { cls: 'message-content' });
 			content.textContent = message.content;
+			
+			// Add token statistics for AI messages
+			if (message.role === 'assistant' && message.metadata) {
+				const meta = message.metadata;
+				const tokenInfo = messageEl.createEl('div', { cls: 'ai-token-stats' });
+				
+				const stats = [];
+				if (meta.outputTokens && meta.outputTokens > 0) {
+					stats.push(`${meta.outputTokens} tokens`);
+				}
+				if (meta.tokensPerSecond && meta.tokensPerSecond > 0) {
+					stats.push(`${meta.tokensPerSecond} tok/s`);
+				} else if (meta.charPerSecond && meta.charPerSecond > 0) {
+					stats.push(`${meta.charPerSecond} char/s`);
+				}
+				if (meta.totalDuration) {
+					stats.push(`${meta.totalDuration}ms`);
+				}
+				
+				if (stats.length > 0) {
+					tokenInfo.textContent = `📊 ${stats.join(' • ')}`;
+				}
+			}
 		});
 		
 		// Auto-scroll to bottom after rendering messages
@@ -3733,26 +3770,42 @@ class AIChatModal extends Modal {
 				undefined, // max tokens (unlimited)
 				requestId,
 				this.currentSession.systemPrompt,
-				(chunk: string, fullText: string) => {
+				(chunk: string, fullText: string, metadata?: any) => {
 					// Update the AI message in real-time
 					this.currentSession.messages[aiMessageIndex].content = fullText;
 					
+					// Store metadata when received (usually at the end)
+					if (metadata && metadata.tokenStats) {
+						this.currentSession.messages[aiMessageIndex].metadata = {
+							outputTokens: metadata.tokenStats.outputTokens,
+							inputTokens: metadata.tokenStats.inputTokens,
+							tokensPerSecond: metadata.tokenStats.tokensPerSecond,
+							totalDuration: metadata.tokenStats.totalDuration,
+							charPerSecond: metadata.tokenStats.charPerSecond
+						};
+						
+						// Re-render to show token stats
+						this.renderMessages();
+						
+						// Maintain scroll position after re-render
+						setTimeout(() => {
+							this.chatContainer.scrollTop = this.chatContainer.scrollHeight;
+						}, 10);
+					}
+					
 					// Update content safely - use textContent for plain text display
 					if (contentElement) {
-						console.log(`Chat streaming update - Chunk: "${chunk}", Full text length: ${fullText.length}`);
-						console.log(`Full text preview: "${fullText.substring(0, 100)}..."`);
-						
 						// Use textContent to ensure all content is displayed as plain text
 						// This prevents any HTML interpretation and content hiding
 						contentElement.textContent = fullText;
 						
-						console.log(`Content element after update: "${contentElement.textContent.substring(0, 100)}..."`);
-						
 						// Ensure the container is scrolled to the bottom to show new content
-						// Use requestAnimationFrame for smooth scrolling
-						requestAnimationFrame(() => {
-							this.chatContainer.scrollTop = this.chatContainer.scrollHeight;
-						});
+						// Use requestAnimationFrame for smooth scrolling (only if no metadata to avoid double-scroll)
+						if (!metadata) {
+							requestAnimationFrame(() => {
+								this.chatContainer.scrollTop = this.chatContainer.scrollHeight;
+							});
+						}
 					}
 					
 					// Save session periodically during streaming to ensure content is preserved
@@ -3766,7 +3819,6 @@ class AIChatModal extends Modal {
 			// Only update final response if it's different and not empty
 			// The streaming callback already updates the content, so we only need to update if there's a difference
 			if (aiResponse && aiResponse !== this.currentSession.messages[aiMessageIndex].content) {
-				console.log(`Final AI response differs from streamed content. Updating to: "${aiResponse.substring(0, 100)}..."`);
 				this.currentSession.messages[aiMessageIndex].content = aiResponse;
 				
 				// Update the displayed content as well
@@ -3776,8 +3828,6 @@ class AIChatModal extends Modal {
 			}
 
 			// Save session after final update
-			console.log(`Saving session after AI response. Final content length: ${this.currentSession.messages[aiMessageIndex].content.length}`);
-			console.log(`Final content preview: "${this.currentSession.messages[aiMessageIndex].content.substring(0, 100)}..."`);
 			this.saveSession();
 
 		} catch (error) {
