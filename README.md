@@ -271,6 +271,7 @@ Use "Rebuild Embeddings Cache" to refresh all embeddings when:
 - **Embedding Model**: Model for creating embeddings  
 - **Auto-update Embeddings**: Update embeddings when files are saved
 - **Max Similar Notes**: Number of similar notes to show (1-10)
+- **Streaming Batch Size**: Number of chunks to batch together for smoother UI updates (default: 5)
 
 ### Per-Vault Settings
 
@@ -297,8 +298,13 @@ This allows different projects to use different models and maintains separate ca
 
 **Slow performance**
 - Consider using smaller/faster models
+- Adjust streaming batch size (lower = more responsive, higher = more efficient)
 - Disable auto-embedding updates for large vaults
 - Rebuild cache during off-peak times
+
+**Streaming performance issues**
+- **Choppy/stuttering text**: Increase streaming batch size in settings
+- **Compare with Ollama CLI**: Plugin streaming should now match CLI speed with optimizations
 
 **Models not found**
 - Run `ollama list` to see available models

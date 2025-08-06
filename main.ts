@@ -99,6 +99,8 @@ interface AIMarkdownAssistantSettings {
 	lastModelRefresh: number;
 	textInputBuffer: string[];
 	enableThinking: boolean;
+	// UI optimization settings
+	streamingBatchSize: number;
 	// Token limits for different operations
 	tokenLimits: {
 		// Tag suggestion tokens
@@ -131,6 +133,19 @@ interface AIMarkdownAssistantSettings {
 	useUnlimitedTokens: boolean;
 	// UI state for collapsible sections
 	tokenLimitsCollapsed: boolean;
+	// Chat conversation history
+	chatHistory: Array<{
+		id: string;
+		timestamp: number;
+		systemPrompt: string;
+		messages: Array<{
+			role: 'user' | 'assistant';
+			content: string;
+			timestamp: number;
+		}>;
+	}>;
+	// Current chat session ID
+	currentChatSessionId?: string;
 }
 
 const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
@@ -143,6 +158,8 @@ const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
 	lastModelRefresh: 0,
 	textInputBuffer: [],
 	enableThinking: true,
+	// UI optimization settings
+	streamingBatchSize: 5,
 	// Default token limits for different operations
 	tokenLimits: {
 		tagSuggestion: {
@@ -167,7 +184,9 @@ const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
 		}
 	},
 	useUnlimitedTokens: false,
-	tokenLimitsCollapsed: true  // Start collapsed to reduce clutter
+	tokenLimitsCollapsed: true,  // Start collapsed to reduce clutter
+	chatHistory: [],
+	currentChatSessionId: undefined
 };
 
 const VIEW_TYPE_AI_ASSISTANT = "ai-assistant-sidebar";
@@ -327,6 +346,37 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			}
 		});
 
+		this.addCommand({
+			id: 'test-ollama-connection',
+			name: 'Test Ollama Connection',
+			callback: async () => {
+				const notice = new Notice('Testing Ollama connection...', 0);
+				
+				try {
+					const result = await this.aiService.testConnection();
+					notice.hide();
+					
+					if (result.success) {
+						new Notice(`✅ ${result.message}`, 5000);
+						console.log('Connection test details:', result.details);
+					} else {
+						new Notice(`❌ Connection failed: ${result.message}`, 8000);
+						console.error('Connection test failed:', result.details);
+						
+						// Show detailed error information
+						if (result.details?.suggestions) {
+							const suggestions = result.details.suggestions.join('\n• ');
+							new Notice(`Suggestions:\n• ${suggestions}`, 10000);
+						}
+					}
+				} catch (error) {
+					notice.hide();
+					new Notice(`❌ Connection test error: ${error.message}`, 8000);
+					console.error('Connection test error:', error);
+				}
+			}
+		});
+
 		// Command to switch to edit mode for text selection
 		this.addCommand({
 			id: 'switch-to-edit-mode',
@@ -380,6 +430,14 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			name: 'Cancel All AI Requests',
 			callback: () => {
 				this.cancelAllAIRequests();
+			}
+		});
+
+		this.addCommand({
+			id: 'open-ai-chat',
+			name: 'Chat with AI',
+			callback: () => {
+				new AIChatModal(this.app, this).open();
 			}
 		});
 
@@ -898,43 +956,44 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 				return;
 			}
 
-			// Create request ID and show cancellable loading modal
+			// Create request ID and show streaming modal
 			const requestId = 'suggestTags_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-			const loadingModal = new CancellableLoadingModal(
-				this.app, 
-				requestId, 
-				this.aiService, 
-				'🏷️ Analyzing content and generating tags using AI...',
-				() => {
-					new Notice('Tag generation cancelled');
-				}
+			const streamingModal = new StreamingModal(
+				this.app,
+				"🏷️ Generating Tags",
+				'tags',
+				contentData.editor || editor,
+				this,
+				requestId
 			);
-			loadingModal.open();
+			streamingModal.open();
 
 			try {
 				console.log(`Current AI service model: ${this.aiService.model}`);
 				console.log(`Content preview: ${contentData.content.substring(0, 100)}...`);
 				
-				const tags = await this.aiService.suggestTags(contentData.content, requestId);
+				const tags = await this.aiService.suggestTagsStreaming(
+					contentData.content, 
+					requestId,
+					(chunk: string, fullText: string) => {
+						streamingModal.updateContent(chunk, fullText);
+					}
+				);
 				
-				// Close loading modal
-				loadingModal.close();
+				streamingModal.markComplete();
 				
 				console.log(`Generated tags:`, tags);
 				if (tags.length > 0) {
 					new Notice('✅ Tags generated successfully!');
-					new SuggestionModal(this.app, 'Suggested Tags', tags.join(', '), 'tags', contentData.editor || editor).open();
 				} else {
 					// Check if it was cancelled vs. no results
 					if (this.aiService.isRequestActive(requestId)) {
 						new Notice('❌ No tags suggested');
 					}
-					// If cancelled, the modal already showed the cancellation message
 				}
 			} catch (error) {
-				loadingModal.close();
 				console.error('Error generating tags:', error);
-				new Notice(`❌ Failed to generate tags: ${error}`);
+				streamingModal.markError(`Failed to generate tags: ${error}`);
 			}
 		} catch (error) {
 			console.error('Error in suggestTags method:', error);
@@ -949,28 +1008,31 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			return;
 		}
 
-		// Create request ID and show cancellable loading modal
+		// Create request ID and show streaming modal
 		const requestId = 'suggestTitle_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-		const loadingModal = new CancellableLoadingModal(
-			this.app, 
-			requestId, 
-			this.aiService, 
-			'💡 Analyzing content and generating title using AI...',
-			() => {
-				new Notice('Title generation cancelled');
-			}
+		const streamingModal = new StreamingModal(
+			this.app,
+			"💡 Generating Title",
+			'title',
+			contentData.editor || editor,
+			this,
+			requestId
 		);
-		loadingModal.open();
+		streamingModal.open();
 
 		try {
-			const title = await this.aiService.suggestTitle(contentData.content, requestId);
+			const title = await this.aiService.suggestTitleStreaming(
+				contentData.content, 
+				requestId,
+				(chunk: string, fullText: string) => {
+					streamingModal.updateContent(chunk, fullText);
+				}
+			);
 			
-			// Close loading modal
-			loadingModal.close();
+			streamingModal.markComplete();
 			
 			if (title) {
 				new Notice('✅ Title generated successfully!');
-				new SuggestionModal(this.app, 'Suggested Title', title, 'title', contentData.editor || editor).open();
 			} else {
 				// Check if it was cancelled vs. no results
 				if (this.aiService.isRequestActive(requestId)) {
@@ -978,8 +1040,8 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 				}
 			}
 		} catch (error) {
-			loadingModal.close();
-			new Notice(`❌ Error suggesting title: ${error}`);
+			console.error('Error generating title:', error);
+			streamingModal.markError(`Failed to generate title: ${error}`);
 		}
 	}
 
@@ -990,28 +1052,31 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			return;
 		}
 
-		// Create request ID and show cancellable loading modal
+		// Create request ID and show streaming modal
 		const requestId = 'summarizeContent_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-		const loadingModal = new CancellableLoadingModal(
-			this.app, 
-			requestId, 
-			this.aiService, 
-			'📋 Analyzing content and generating summary using AI...',
-			() => {
-				new Notice('Summarization cancelled');
-			}
+		const streamingModal = new StreamingModal(
+			this.app,
+			"📋 Generating Summary",
+			'summary',
+			contentData.editor || editor,
+			this,
+			requestId
 		);
-		loadingModal.open();
+		streamingModal.open();
 
 		try {
-			const summary = await this.aiService.summarizeContent(contentData.content, requestId);
+			const summary = await this.aiService.summarizeContentStreaming(
+				contentData.content, 
+				requestId,
+				(chunk: string, fullText: string) => {
+					streamingModal.updateContent(chunk, fullText);
+				}
+			);
 			
-			// Close loading modal
-			loadingModal.close();
+			streamingModal.markComplete();
 			
 			if (summary) {
 				new Notice('✅ Summary generated successfully!');
-				new SuggestionModal(this.app, 'Content Summary', summary, 'summary', contentData.editor || editor).open();
 			} else {
 				// Check if it was cancelled vs. no results
 				if (this.aiService.isRequestActive(requestId)) {
@@ -1019,8 +1084,8 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 				}
 			}
 		} catch (error) {
-			loadingModal.close();
-			new Notice(`❌ Error summarizing content: ${error}`);
+			console.error('Error summarizing content:', error);
+			streamingModal.markError(`Failed to generate summary: ${error}`);
 		}
 	}
 
@@ -1044,28 +1109,32 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			return;
 		}
 
-		// Create request ID and show cancellable loading modal
+		// Create request ID and show streaming modal
 		const requestId = 'polishContent_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-		const loadingModal = new CancellableLoadingModal(
-			this.app, 
-			requestId, 
-			this.aiService, 
-			`✨ Polishing content (${styleNames[style]} style) using AI...`,
-			() => {
-				new Notice('Content polishing cancelled');
-			}
+		const streamingModal = new StreamingModal(
+			this.app,
+			`✨ Polishing Content (${styleNames[style]})`,
+			'polish',
+			contentData.editor || editor,
+			this,
+			requestId
 		);
-		loadingModal.open();
+		streamingModal.open();
 
 		try {
-			const polished = await this.aiService.polishContent(contentData.content, style, requestId);
+			const polished = await this.aiService.polishContentStreaming(
+				contentData.content, 
+				style, 
+				requestId,
+				(chunk: string, fullText: string) => {
+					streamingModal.updateContent(chunk, fullText);
+				}
+			);
 			
-			// Close loading modal
-			loadingModal.close();
+			streamingModal.markComplete();
 			
 			if (polished && polished !== contentData.content) {
 				new Notice(`✅ Content polished successfully (${styleNames[style]} style)!`);
-				new SuggestionModal(this.app, `Polished Content (${styleNames[style]})`, polished, 'polish', contentData.editor || editor).open();
 			} else {
 				// Check if it was cancelled vs. no results
 				if (this.aiService.isRequestActive(requestId)) {
@@ -1073,8 +1142,8 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 				}
 			}
 		} catch (error) {
-			loadingModal.close();
-			new Notice(`❌ Error polishing content: ${error}`);
+			console.error('Error polishing content:', error);
+			streamingModal.markError(`Failed to polish content: ${error}`);
 		}
 	}
 
@@ -1725,6 +1794,11 @@ class AIAssistantView extends ItemView {
 			}
 		});
 
+		const chatBtn = inputContent.createEl("button", { text: "Chat with AI", cls: "ai-button" });
+		chatBtn.addEventListener("click", () => {
+			new AIChatModal(this.app, this.plugin).open();
+		});
+
 		// Cache Management section
 		const cacheSection = this.createCollapsibleSection(container, "⚙️ Cache Management", "cache");
 		const cacheContent = cacheSection.content;
@@ -2099,6 +2173,15 @@ class CancellableLoadingModal extends Modal {
 	}
 
 	onClose() {
+		// Cancel the request if it's still active
+		if (this.aiService.isRequestActive(this.requestId)) {
+			console.log(`Auto-cancelling request on modal close: ${this.requestId}`);
+			this.aiService.cancelRequest(this.requestId);
+			if (this.onCancel) {
+				this.onCancel();
+			}
+		}
+		
 		const { contentEl } = this;
 		contentEl.empty();
 	}
@@ -2375,6 +2458,338 @@ class TextInputModal extends Modal {
 	}
 
 	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
+// Streaming Modal for real-time AI responses
+class StreamingModal extends Modal {
+	title: string;
+	type: string;
+	editor: Editor | null;
+	plugin: AIMarkdownAssistantPlugin;
+	private contentArea: HTMLElement;
+	private fullText: string = '';
+	private statusEl: HTMLElement;
+	private buttonContainer: HTMLElement;
+	private cancelButton: HTMLElement;
+	private copyButton: HTMLElement;
+	private insertButton: HTMLElement;
+	private isComplete: boolean = false;
+	private requestId: string;
+	private abortController: AbortController;
+
+	constructor(app: App, title: string, type: string, editor: Editor | null, plugin: AIMarkdownAssistantPlugin, requestId: string) {
+		super(app);
+		this.title = title;
+		this.type = type;
+		this.editor = editor;
+		this.plugin = plugin;
+		this.requestId = requestId;
+		this.abortController = new AbortController();
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.addClass('ai-streaming-modal');
+		
+		// Header
+		const headerEl = contentEl.createEl("div", { cls: "ai-streaming-header" });
+		headerEl.createEl("h2", { text: this.title });
+		
+		// Status indicator
+		this.statusEl = headerEl.createEl("div", { 
+			cls: "ai-streaming-status",
+			text: "🤖 AI is thinking..."
+		});
+
+		// Content area for streaming text
+		this.contentArea = contentEl.createEl("div", { cls: "ai-streaming-content" });
+		this.contentArea.createEl("div", { 
+			cls: "ai-streaming-placeholder",
+			text: "Waiting for AI response..."
+		});
+
+		// Button container
+		this.buttonContainer = contentEl.createEl("div", { cls: "ai-modal-buttons" });
+		
+		// Cancel button (initially visible)
+		this.cancelButton = this.buttonContainer.createEl("button", { 
+			text: "Cancel", 
+			cls: "ai-button-warning" 
+		});
+		this.cancelButton.addEventListener("click", () => {
+			this.cancelRequest();
+		});
+
+		// Copy button (initially hidden)
+		this.copyButton = this.buttonContainer.createEl("button", { 
+			text: "Copy to Clipboard", 
+			cls: "mod-cta",
+			attr: { style: "display: none;" }
+		});
+		this.copyButton.addEventListener("click", () => {
+			navigator.clipboard.writeText(this.fullText);
+			new Notice("Copied to clipboard");
+		});
+
+		// Insert/Replace button (initially hidden)
+		if (this.editor) {
+			this.insertButton = this.buttonContainer.createEl("button", { 
+				text: this.getInsertButtonText(), 
+				cls: "mod-cta",
+				attr: { style: "display: none;" }
+			});
+			this.insertButton.addEventListener("click", () => {
+				this.insertContent();
+			});
+		}
+
+		// Add custom styles for streaming
+		this.addStreamingStyles();
+	}
+
+	private addStreamingStyles() {
+		const style = document.createElement('style');
+		style.textContent = `
+			.ai-streaming-modal {
+				width: 100%;
+				max-width: 100%;
+				min-width: auto;
+				margin: 0;
+				padding: 0;
+				box-sizing: border-box;
+			}
+			
+			.ai-streaming-header {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+				margin-bottom: 15px;
+				padding-bottom: 10px;
+				border-bottom: 1px solid var(--background-modifier-border);
+				width: 100%;
+				max-width: 100%;
+				box-sizing: border-box;
+				flex-wrap: wrap;
+			}
+			.ai-streaming-status {
+				font-size: 12px;
+				color: var(--text-muted);
+				display: flex;
+				align-items: center;
+				gap: 5px;
+			}
+			.ai-streaming-status.active::after {
+				content: '';
+				width: 8px;
+				height: 8px;
+				background: var(--color-accent);
+				border-radius: 50%;
+				animation: pulse 1.5s infinite;
+			}
+			.ai-streaming-content {
+				min-height: 200px;
+				max-height: 400px;
+				overflow-y: auto;
+				overflow-x: hidden;
+				padding: 15px;
+				background: var(--background-secondary);
+				border-radius: 8px;
+				margin-bottom: 15px;
+				font-family: var(--font-monospace);
+				font-size: 14px;
+				line-height: 1.5;
+				white-space: pre-wrap;
+				word-wrap: break-word;
+				word-break: break-word;
+				width: 100%;
+				max-width: 100%;
+				box-sizing: border-box;
+			}
+			.ai-streaming-text {
+				width: 100%;
+				max-width: 100%;
+				white-space: pre-wrap;
+				word-wrap: break-word;
+				word-break: break-word;
+				overflow-wrap: break-word;
+				box-sizing: border-box;
+			}
+			.ai-streaming-placeholder {
+				color: var(--text-muted);
+				font-style: italic;
+				text-align: center;
+				padding: 50px 20px;
+			}
+			.ai-streaming-cursor::after {
+				content: '▋';
+				color: var(--color-accent);
+				animation: blink 1s infinite;
+			}
+			@keyframes pulse {
+				0% { opacity: 1; }
+				50% { opacity: 0.5; }
+				100% { opacity: 1; }
+			}
+			@keyframes blink {
+				0%, 50% { opacity: 1; }
+				51%, 100% { opacity: 0; }
+			}
+		`;
+		document.head.appendChild(style);
+		
+		// Store reference to remove on close
+		(this as any)._streamingStyle = style;
+	}
+
+	updateContent(chunk: string, fullText: string) {
+		this.fullText = fullText;
+		
+		// Update status
+		this.statusEl.textContent = "🤖 Generating response...";
+		this.statusEl.addClass('active');
+		
+		// Find existing text element or create new one
+		let textEl = this.contentArea.querySelector('.ai-streaming-text') as HTMLElement;
+		if (!textEl) {
+			// Clear placeholder if this is the first update
+			this.contentArea.empty();
+			textEl = this.contentArea.createEl("div", { 
+				cls: "ai-streaming-text ai-streaming-cursor"
+			});
+		}
+		
+		// Update the text content without clearing
+		textEl.textContent = fullText;
+		
+		// Auto-scroll to bottom
+		this.contentArea.scrollTop = this.contentArea.scrollHeight;
+	}
+
+	markComplete() {
+		this.isComplete = true;
+		
+		// Update status
+		this.statusEl.textContent = "✅ Complete";
+		this.statusEl.removeClass('active');
+		
+		// Remove cursor
+		const textEl = this.contentArea.querySelector('.ai-streaming-text');
+		if (textEl) {
+			textEl.removeClass('ai-streaming-cursor');
+		}
+		
+		// Show action buttons, hide cancel
+		this.cancelButton.style.display = 'none';
+		this.copyButton.style.display = 'inline-block';
+		if (this.insertButton) {
+			this.insertButton.style.display = 'inline-block';
+		}
+
+		// Add close button
+		const closeBtn = this.buttonContainer.createEl("button", { text: "Close" });
+		closeBtn.addEventListener("click", () => this.close());
+	}
+
+	markError(error: string) {
+		this.isComplete = true;
+		
+		// Update status
+		this.statusEl.textContent = "❌ Error";
+		this.statusEl.removeClass('active');
+		
+		// Show error in content area
+		this.contentArea.empty();
+		this.contentArea.createEl("div", { 
+			cls: "ai-error-message",
+			text: error,
+			attr: { style: "color: var(--text-error); padding: 20px; text-align: center;" }
+		});
+		
+		// Hide all buttons except close
+		this.cancelButton.style.display = 'none';
+		this.copyButton.style.display = 'none';
+		if (this.insertButton) {
+			this.insertButton.style.display = 'none';
+		}
+
+		// Add close button
+		const closeBtn = this.buttonContainer.createEl("button", { text: "Close" });
+		closeBtn.addEventListener("click", () => this.close());
+	}
+
+	cancelRequest() {
+		// Cancel the AI request
+		this.abortController.abort();
+		this.plugin.aiService.cancelRequest(this.requestId);
+		
+		// Update UI
+		this.statusEl.textContent = "🚫 Cancelled";
+		this.statusEl.removeClass('active');
+		
+		this.cancelButton.textContent = "Cancelled";
+		(this.cancelButton as HTMLButtonElement).disabled = true;
+		
+		// Add close button
+		const closeBtn = this.buttonContainer.createEl("button", { text: "Close" });
+		closeBtn.addEventListener("click", () => this.close());
+		
+		new Notice("AI request cancelled");
+	}
+
+	private getInsertButtonText(): string {
+		switch (this.type) {
+			case 'tags': return 'Append Tags';
+			case 'polish': return 'Replace Content';
+			case 'template': return 'Insert at Cursor';
+			default: return 'Insert at Cursor';
+		}
+	}
+
+	private insertContent() {
+		if (!this.editor || !this.fullText) return;
+
+		switch (this.type) {
+			case 'tags':
+				const currentContent = this.editor.getValue();
+				const tags = this.fullText.split(', ').map(tag => `#${tag}`).join(' ');
+				this.editor.setValue(currentContent + '\n\n' + tags);
+				new Notice("Tags appended");
+				break;
+				
+			case 'polish':
+				const selection = this.editor.getSelection();
+				if (selection) {
+					this.editor.replaceSelection(this.fullText);
+				} else {
+					this.editor.setValue(this.fullText);
+				}
+				new Notice("Content replaced");
+				break;
+				
+			default:
+				this.editor.replaceSelection(this.fullText);
+				new Notice("Content inserted");
+				break;
+		}
+		
+		this.close();
+	}
+
+	onClose() {
+		// Clean up styles
+		const style = (this as any)._streamingStyle;
+		if (style && style.parentNode) {
+			style.parentNode.removeChild(style);
+		}
+
+		// Cancel any ongoing request
+		if (!this.isComplete) {
+			this.cancelRequest();
+		}
+
 		const { contentEl } = this;
 		contentEl.empty();
 	}
@@ -2726,6 +3141,874 @@ class ModelSelectionModal extends Modal {
 	}
 }
 
+// Modal for AI chat functionality
+class AIChatModal extends Modal {
+	plugin: AIMarkdownAssistantPlugin;
+	chatContainer: HTMLElement;
+	userInput: HTMLTextAreaElement;
+	sendButton: HTMLButtonElement;
+	cancelButton: HTMLButtonElement;
+	systemPromptInput: HTMLTextAreaElement;
+	sessionId: string;
+	currentRequestId: string | null = null;
+	currentSession: {
+		id: string;
+		timestamp: number;
+		systemPrompt: string;
+		messages: Array<{
+			role: 'user' | 'assistant';
+			content: string;
+			timestamp: number;
+			metadata?: {
+				outputTokens?: number;
+				inputTokens?: number;
+				tokensPerSecond?: number;
+				totalDuration?: number;
+				charPerSecond?: number;
+			};
+		}>;
+	};
+
+	constructor(app: App, plugin: AIMarkdownAssistantPlugin) {
+		super(app);
+		this.plugin = plugin;
+		// Create new session or use existing one
+		this.sessionId = this.plugin.settings.currentChatSessionId || this.generateSessionId();
+		this.currentSession = this.loadOrCreateSession();
+	}
+
+	private generateSessionId(): string {
+		return 'chat_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+	}
+
+	private loadOrCreateSession() {
+		// Try to find existing session
+		const existingSession = this.plugin.settings.chatHistory.find(s => s.id === this.sessionId);
+		if (existingSession) {
+			return existingSession;
+		}
+
+		// Create new session
+		const newSession = {
+			id: this.sessionId,
+			timestamp: Date.now(),
+			systemPrompt: 'You are a helpful AI assistant.',
+			messages: [] as Array<{
+				role: 'user' | 'assistant';
+				content: string;
+				timestamp: number;
+				metadata?: {
+					outputTokens?: number;
+					inputTokens?: number;
+					tokensPerSecond?: number;
+					totalDuration?: number;
+					charPerSecond?: number;
+				};
+			}>
+		};
+
+		this.plugin.settings.chatHistory.push(newSession);
+		this.plugin.settings.currentChatSessionId = this.sessionId;
+		this.plugin.saveSettings();
+		
+		return newSession;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass('ai-chat-modal');
+
+		// Add CSS styles
+		const style = document.createElement('style');
+		style.textContent = `
+			/* Override Obsidian's default modal styles */
+			.modal-container:has(.ai-chat-modal) {
+				width: 85vw !important;
+				max-width: 1000px !important;
+				left: 50% !important;
+				transform: translateX(-50%) !important;
+			}
+			.modal:has(.ai-chat-modal) {
+				width: 100% !important;
+				max-width: none !important;
+				padding: 0 !important;
+				margin: 0 !important;
+			}
+			.modal-content:has(.ai-chat-modal) {
+				width: 100% !important;
+				max-width: none !important;
+				padding: 0 !important;
+				margin: 0 !important;
+			}
+			/* Force all possible Obsidian modal containers to full width */
+			.modal-container:has(.ai-chat-modal) * {
+				max-width: none !important;
+			}
+			.ai-chat-modal {
+				width: 100% !important;
+				max-width: none !important;
+				height: auto;
+				max-height: 90vh;
+				min-height: 500px;
+				background: var(--background-primary);
+				border: 1px solid var(--background-modifier-border);
+				border-radius: 8px;
+				box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
+				overflow: hidden;
+				box-sizing: border-box;
+				margin: 0 !important;
+				padding: 0 !important;
+			}
+			.ai-chat-container {
+				display: flex;
+				flex-direction: column;
+				height: 100%;
+				min-height: 500px;
+				overflow: hidden;
+				box-sizing: border-box;
+				width: 100% !important;
+				max-width: none !important;
+			}
+			.ai-chat-header {
+				padding: 20px 24px 16px 24px;
+				border-bottom: 1px solid var(--background-modifier-border);
+				background: var(--background-secondary);
+				flex-shrink: 0;
+				width: 100% !important;
+				max-width: none !important;
+				box-sizing: border-box;
+			}
+			.ai-chat-header h2 {
+				margin: 0 0 8px 0;
+				font-size: 1.3em;
+				font-weight: 600;
+				color: var(--text-normal);
+			}
+			.session-info {
+				font-size: 0.85em;
+				color: var(--text-muted);
+				margin: 0;
+				opacity: 0.8;
+			}
+			.ai-chat-messages {
+				padding: 20px 24px;
+				flex: 1;
+				overflow-y: auto;
+				overflow-x: hidden;
+				max-height: 300px;
+				min-height: 200px;
+				width: 100% !important;
+				max-width: none !important;
+				box-sizing: border-box;
+			}
+			.ai-chat-message {
+				margin-bottom: 16px;
+				padding: 14px 16px;
+				border-radius: 12px;
+				word-wrap: break-word;
+				overflow-wrap: break-word;
+				word-break: break-word;
+				line-height: 1.5;
+				box-sizing: border-box;
+				max-width: 100%;
+			}
+			.ai-chat-message.user {
+				background: var(--interactive-accent);
+				color: var(--text-on-accent);
+				margin-left: 60px;
+				margin-right: 0;
+				max-width: calc(100% - 60px);
+			}
+			.ai-chat-message.assistant {
+				background: var(--background-secondary);
+				color: var(--text-normal);
+				margin-right: 60px;
+				margin-left: 0;
+				border: 1px solid var(--background-modifier-border);
+				max-width: calc(100% - 60px);
+			}
+			.ai-chat-message.welcome {
+				background: var(--background-secondary-alt);
+				color: var(--text-normal);
+				margin: 0;
+				border: 1px solid var(--background-modifier-border);
+			}
+			.ai-chat-message .message-header {
+				font-size: 0.8em;
+				color: var(--text-muted);
+				margin-bottom: 6px;
+				font-weight: 500;
+			}
+			.ai-chat-message.user .message-header {
+				color: rgba(255, 255, 255, 0.8);
+			}
+			.ai-chat-message .message-content {
+				white-space: pre-wrap;
+				word-wrap: break-word;
+				overflow-wrap: break-word;
+				line-height: 1.5;
+			}
+			.ai-chat-input-area {
+				padding: 20px 24px 24px 24px;
+				border-top: 1px solid var(--background-modifier-border);
+				background: var(--background-primary);
+				flex-shrink: 0;
+				width: 100% !important;
+				max-width: none !important;
+				box-sizing: border-box;
+			}
+			.ai-chat-system-prompt {
+				margin-bottom: 16px;
+			}
+			.ai-chat-system-prompt label {
+				display: block;
+				margin-bottom: 6px;
+				font-weight: 500;
+				font-size: 0.9em;
+				color: var(--text-normal);
+			}
+			.ai-chat-system-prompt textarea {
+				width: 100%;
+				min-height: 60px;
+				max-height: 120px;
+				box-sizing: border-box;
+				border: 1px solid var(--background-modifier-border);
+				border-radius: 6px;
+				padding: 10px 12px;
+				font-size: 0.9em;
+				font-family: var(--font-interface);
+				background: var(--background-primary);
+				color: var(--text-normal);
+				resize: vertical;
+			}
+			.ai-chat-system-prompt textarea:focus {
+				outline: none;
+				border-color: var(--interactive-accent);
+			}
+			.ai-chat-user-input {
+				display: flex;
+				flex-direction: column;
+				gap: 12px;
+			}
+			.ai-chat-user-input textarea {
+				width: 100%;
+				min-height: 80px;
+				max-height: 150px;
+				box-sizing: border-box;
+				border: 2px solid var(--background-modifier-border);
+				border-radius: 8px;
+				padding: 12px 14px;
+				font-size: 0.95em;
+				font-family: var(--font-interface);
+				background: var(--background-primary);
+				color: var(--text-normal);
+				resize: vertical;
+				transition: border-color 0.2s ease;
+			}
+			.ai-chat-user-input textarea:focus {
+				outline: none;
+				border-color: var(--interactive-accent);
+			}
+			.ai-chat-controls {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+				gap: 12px;
+				margin-top: 4px;
+			}
+			.ai-chat-button-group {
+				display: flex;
+				gap: 8px;
+				flex-wrap: wrap;
+			}
+			.ai-chat-button {
+				padding: 10px 16px;
+				border: none;
+				border-radius: 6px;
+				background: var(--interactive-accent);
+				color: var(--text-on-accent);
+				cursor: pointer;
+				font-size: 0.9em;
+				font-weight: 500;
+				white-space: nowrap;
+				transition: all 0.2s ease;
+				min-height: 36px;
+				display: inline-flex;
+				align-items: center;
+				justify-content: center;
+			}
+			.ai-chat-button:hover {
+				background: var(--interactive-accent-hover);
+				transform: translateY(-1px);
+			}
+			.ai-chat-button:active {
+				transform: translateY(0);
+			}
+			.ai-chat-button:disabled {
+				opacity: 0.6;
+				cursor: not-allowed;
+				transform: none;
+			}
+			.ai-chat-button.secondary {
+				background: var(--background-secondary);
+				color: var(--text-normal);
+				border: 1px solid var(--background-modifier-border);
+			}
+			.ai-chat-button.secondary:hover {
+				background: var(--background-modifier-hover);
+			}
+			.ai-chat-button.small {
+				padding: 8px 12px;
+				font-size: 0.85em;
+				min-height: 32px;
+			}
+			
+			/* Responsive design */
+			@media (max-width: 1200px) {
+				.modal-container:has(.ai-chat-modal) {
+					width: 90vw !important;
+					max-width: 900px !important;
+				}
+			}
+			@media (max-width: 900px) {
+				.modal-container:has(.ai-chat-modal) {
+					width: 92vw !important;
+					max-width: none !important;
+				}
+				.ai-chat-modal {
+					max-height: 85vh;
+				}
+				.ai-chat-header {
+					padding: 16px 20px 12px 20px;
+				}
+				.ai-chat-messages {
+					padding: 16px 20px;
+				}
+				.ai-chat-input-area {
+					padding: 16px 20px 20px 20px;
+				}
+				.ai-chat-message.user {
+					margin-left: 40px;
+					max-width: calc(100% - 40px);
+				}
+				.ai-chat-message.assistant {
+					margin-right: 40px;
+					max-width: calc(100% - 40px);
+				}
+			}
+			@media (max-width: 600px) {
+				.modal-container:has(.ai-chat-modal) {
+					width: 95vw !important;
+				}
+				.ai-chat-modal {
+					max-height: 90vh;
+				}
+				.ai-chat-controls {
+					flex-direction: column;
+					align-items: stretch;
+					gap: 8px;
+				}
+				.ai-chat-button-group {
+					justify-content: center;
+					width: 100%;
+				}
+				.ai-chat-button {
+					flex: 1;
+					min-width: 0;
+				}
+				.ai-chat-message.user {
+					margin-left: 20px;
+					max-width: calc(100% - 20px);
+				}
+				.ai-chat-message.assistant {
+					margin-right: 20px;
+					max-width: calc(100% - 20px);
+				}
+			}
+			@media (max-width: 400px) {
+				.modal-container:has(.ai-chat-modal) {
+					width: 98vw !important;
+				}
+				.ai-chat-message.user,
+				.ai-chat-message.assistant {
+					margin-left: 10px;
+					margin-right: 10px;
+					max-width: calc(100% - 20px);
+				}
+				.ai-chat-header {
+					padding: 12px 16px 8px 16px;
+				}
+				.ai-chat-messages {
+					padding: 12px 16px;
+				}
+				.ai-chat-input-area {
+					padding: 12px 16px 16px 16px;
+				}
+			}
+		`;
+		document.head.appendChild(style);
+
+		// Store reference for cleanup
+		(this as any)._chatStyle = style;
+
+		// Header
+		const header = contentEl.createEl('div', { cls: 'ai-chat-header' });
+		header.createEl('h2', { text: '🤖 Chat with AI' });
+		
+		const sessionInfo = header.createEl('div', { cls: 'session-info' });
+		sessionInfo.style.fontSize = '0.8em';
+		sessionInfo.style.color = 'var(--text-muted)';
+		sessionInfo.textContent = `Session: ${new Date(this.currentSession.timestamp).toLocaleString()}`;
+
+		// Main container
+		const container = contentEl.createEl('div', { cls: 'ai-chat-container' });
+
+		// Messages area
+		this.chatContainer = container.createEl('div', { cls: 'ai-chat-messages' });
+		this.renderMessages();
+
+		// Input area
+		const inputArea = container.createEl('div', { cls: 'ai-chat-input-area' });
+
+		// System prompt section
+		const systemPromptSection = inputArea.createEl('div', { cls: 'ai-chat-system-prompt' });
+		systemPromptSection.createEl('label', { text: 'System Prompt:' });
+		this.systemPromptInput = systemPromptSection.createEl('textarea', {
+			placeholder: 'Enter system prompt (defines AI behavior)...',
+			value: this.currentSession.systemPrompt
+		}) as HTMLTextAreaElement;
+
+		// User input section
+		const userInputSection = inputArea.createEl('div', { cls: 'ai-chat-user-input' });
+		this.userInput = userInputSection.createEl('textarea', {
+			placeholder: 'Type your message here...'
+		}) as HTMLTextAreaElement;
+
+		// Controls - moved under the textarea
+		const controls = userInputSection.createEl('div', { cls: 'ai-chat-controls' });
+		
+		// Primary action group
+		const primaryGroup = controls.createEl('div', { cls: 'ai-chat-button-group' });
+		this.sendButton = primaryGroup.createEl('button', { 
+			text: 'Send', 
+			cls: 'ai-chat-button'
+		}) as HTMLButtonElement;
+		
+		this.cancelButton = primaryGroup.createEl('button', { 
+			text: 'Cancel', 
+			cls: 'ai-chat-button cancel',
+			attr: { style: 'display: none; background-color: var(--interactive-accent-hover); color: white;' }
+		}) as HTMLButtonElement;
+
+		// Quick actions group  
+		const quickActionsGroup = controls.createEl('div', { cls: 'ai-chat-button-group' });
+		
+		const copyLastBtn = quickActionsGroup.createEl('button', { 
+			text: 'Copy Last', 
+			cls: 'ai-chat-button secondary small'
+		});
+		
+		const copyAllBtn = quickActionsGroup.createEl('button', { 
+			text: 'Copy All', 
+			cls: 'ai-chat-button secondary small'
+		});
+
+		// Session management group
+		const sessionGroup = controls.createEl('div', { cls: 'ai-chat-button-group' });
+		
+		const newSessionBtn = sessionGroup.createEl('button', { 
+			text: 'New Session', 
+			cls: 'ai-chat-button secondary small'
+		});
+
+		// Event listeners
+		this.sendButton.addEventListener('click', () => this.sendMessage());
+		this.cancelButton.addEventListener('click', () => this.cancelCurrentRequest());
+		copyLastBtn.addEventListener('click', () => this.copyLastOutput());
+		copyAllBtn.addEventListener('click', () => this.copyAllMessages());
+		newSessionBtn.addEventListener('click', () => this.startNewSession());
+
+		// Handle Enter key (Shift+Enter for newline, Enter to send)
+		this.userInput.addEventListener('keydown', (e) => {
+			if (e.key === 'Enter' && !e.shiftKey) {
+				e.preventDefault();
+				this.sendMessage();
+			}
+			// ESC key to cancel current request
+			if (e.key === 'Escape' && this.currentRequestId) {
+				e.preventDefault();
+				this.cancelCurrentRequest();
+			}
+		});
+
+		// Update system prompt when changed
+		this.systemPromptInput.addEventListener('input', () => {
+			this.currentSession.systemPrompt = this.systemPromptInput.value;
+			this.saveSession();
+		});
+
+		// Focus user input
+		setTimeout(() => this.userInput.focus(), 100);
+		
+		// Add global ESC key handler for the modal
+		this.contentEl.addEventListener('keydown', (e) => {
+			if (e.key === 'Escape' && this.currentRequestId) {
+				e.preventDefault();
+				e.stopPropagation();
+				this.cancelCurrentRequest();
+			}
+		});
+	}
+
+	private renderMessages() {
+		this.chatContainer.empty();
+		
+		if (this.currentSession.messages.length === 0) {
+			const welcomeMsg = this.chatContainer.createEl('div', { cls: 'ai-chat-message welcome' });
+			welcomeMsg.innerHTML = `
+				<div class="message-content">
+					👋 Welcome to AI Chat! Start a conversation by typing a message below.
+					<br><br>
+					💡 <strong>Tips:</strong>
+					<br>• Use the system prompt to define how the AI should behave
+					<br>• Press Enter to send, Shift+Enter for new line
+					<br>• Chat history is automatically saved
+					<br>• Use "Copy All" to copy the entire conversation
+				</div>
+			`;
+			return;
+		}
+
+		this.currentSession.messages.forEach(message => {
+			const messageEl = this.chatContainer.createEl('div', { 
+				cls: `ai-chat-message ${message.role}` 
+			});
+			
+			const header = messageEl.createEl('div', { cls: 'message-header' });
+			header.textContent = `${message.role === 'user' ? '👤 You' : '🤖 AI'} • ${new Date(message.timestamp).toLocaleTimeString()}`;
+			
+			const content = messageEl.createEl('div', { cls: 'message-content' });
+			content.textContent = message.content;
+			
+			// Add token statistics for AI messages
+			if (message.role === 'assistant' && message.metadata) {
+				const meta = message.metadata;
+				const tokenInfo = messageEl.createEl('div', { cls: 'ai-token-stats' });
+				
+				const stats = [];
+				if (meta.outputTokens && meta.outputTokens > 0) {
+					stats.push(`${meta.outputTokens} tokens`);
+				}
+				if (meta.tokensPerSecond && meta.tokensPerSecond > 0) {
+					stats.push(`${meta.tokensPerSecond} tok/s`);
+				} else if (meta.charPerSecond && meta.charPerSecond > 0) {
+					stats.push(`${meta.charPerSecond} char/s`);
+				}
+				if (meta.totalDuration) {
+					stats.push(`${meta.totalDuration}ms`);
+				}
+				
+				if (stats.length > 0) {
+					tokenInfo.textContent = `📊 ${stats.join(' • ')}`;
+				}
+			}
+		});
+		
+		// Auto-scroll to bottom after rendering messages
+		setTimeout(() => {
+			this.chatContainer.scrollTop = this.chatContainer.scrollHeight;
+		}, 10);
+	}
+
+	private async sendMessage() {
+		const userMessage = this.userInput.value.trim();
+		if (!userMessage) return;
+
+		// Disable send button and show cancel button
+		this.sendButton.disabled = true;
+		this.sendButton.textContent = 'Sending...';
+		this.sendButton.style.display = 'none';
+		this.cancelButton.style.display = 'inline-block';
+
+		try {
+			// Add user message
+			this.currentSession.messages.push({
+				role: 'user',
+				content: userMessage,
+				timestamp: Date.now()
+			});
+
+			// Clear input and re-render
+			this.userInput.value = '';
+			this.renderMessages();
+
+			// Add placeholder for AI response that will be updated in real-time
+			const aiMessageIndex = this.currentSession.messages.length;
+			this.currentSession.messages.push({
+				role: 'assistant',
+				content: '',
+				timestamp: Date.now()
+			});
+			this.renderMessages();
+
+			// Get reference to the AI message element that was just created
+			const allMessages = this.chatContainer.querySelectorAll('.ai-chat-message');
+			const currentMessageElement = allMessages[allMessages.length - 1] as HTMLElement;
+			const contentElement = currentMessageElement?.querySelector('.message-content') as HTMLElement;
+
+			// Build conversation context for AI
+			const conversationContext = this.buildConversationContext();
+			
+			// Generate AI response with streaming
+			const requestId = 'chat_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+			this.currentRequestId = requestId;
+			
+			const aiResponse = await this.plugin.aiService.generateTextStreaming(
+				conversationContext,
+				0.7, // temperature
+				undefined, // max tokens (unlimited)
+				requestId,
+				this.currentSession.systemPrompt,
+				(chunk: string, fullText: string, metadata?: any) => {
+					// Update the AI message in real-time
+					this.currentSession.messages[aiMessageIndex].content = fullText;
+					
+					// Store metadata when received (usually at the end)
+					if (metadata && metadata.tokenStats) {
+						this.currentSession.messages[aiMessageIndex].metadata = {
+							outputTokens: metadata.tokenStats.outputTokens,
+							inputTokens: metadata.tokenStats.inputTokens,
+							tokensPerSecond: metadata.tokenStats.tokensPerSecond,
+							totalDuration: metadata.tokenStats.totalDuration,
+							charPerSecond: metadata.tokenStats.charPerSecond
+						};
+						
+						// Re-render to show token stats
+						this.renderMessages();
+						
+						// Maintain scroll position after re-render
+						setTimeout(() => {
+							this.chatContainer.scrollTop = this.chatContainer.scrollHeight;
+						}, 10);
+					}
+					
+					// Update content safely - use textContent for plain text display
+					if (contentElement) {
+						// Use textContent to ensure all content is displayed as plain text
+						// This prevents any HTML interpretation and content hiding
+						contentElement.textContent = fullText;
+						
+						// Ensure the container is scrolled to the bottom to show new content
+						// Use requestAnimationFrame for smooth scrolling (only if no metadata to avoid double-scroll)
+						if (!metadata) {
+							requestAnimationFrame(() => {
+								this.chatContainer.scrollTop = this.chatContainer.scrollHeight;
+							});
+						}
+					}
+					
+					// Save session periodically during streaming to ensure content is preserved
+					// But only save every few chunks to avoid excessive saves
+					if (fullText.length % 50 === 0) {
+						this.saveSession();
+					}
+				}
+			);
+
+			// Only update final response if it's different and not empty
+			// The streaming callback already updates the content, so we only need to update if there's a difference
+			if (aiResponse && aiResponse !== this.currentSession.messages[aiMessageIndex].content) {
+				this.currentSession.messages[aiMessageIndex].content = aiResponse;
+				
+				// Update the displayed content as well
+				if (contentElement) {
+					contentElement.textContent = aiResponse;
+				}
+			}
+
+			// Save session after final update
+			this.saveSession();
+
+		} catch (error) {
+			new Notice(`Error: ${error}`);
+			console.error('Chat error:', error);
+			
+			// If there was an error, remove the empty AI message
+			if (this.currentSession.messages.length > 0 && 
+				this.currentSession.messages[this.currentSession.messages.length - 1].role === 'assistant' &&
+				this.currentSession.messages[this.currentSession.messages.length - 1].content === '') {
+				this.currentSession.messages.pop();
+			}
+			this.renderMessages();
+		} finally {
+			// Clear current request ID and restore button states
+			this.currentRequestId = null;
+			this.sendButton.disabled = false;
+			this.sendButton.textContent = 'Send';
+			this.sendButton.style.display = 'inline-block';
+			this.cancelButton.style.display = 'none';
+			this.userInput.focus();
+		}
+	}
+
+	private cancelCurrentRequest() {
+		if (this.currentRequestId) {
+			console.log(`Cancelling chat request: ${this.currentRequestId}`);
+			this.plugin.aiService.cancelRequest(this.currentRequestId);
+			
+			// Remove the incomplete AI message if it exists
+			if (this.currentSession.messages.length > 0 && 
+				this.currentSession.messages[this.currentSession.messages.length - 1].role === 'assistant' &&
+				this.currentSession.messages[this.currentSession.messages.length - 1].content === '') {
+				this.currentSession.messages.pop();
+			}
+			
+			this.renderMessages();
+			this.saveSession();
+			
+			// Restore button states immediately
+			this.currentRequestId = null;
+			this.sendButton.disabled = false;
+			this.sendButton.textContent = 'Send';
+			this.sendButton.style.display = 'inline-block';
+			this.cancelButton.style.display = 'none';
+			this.userInput.focus();
+			
+			new Notice('Chat request cancelled');
+		}
+	}
+
+	private buildConversationContext(): string {
+		// Build a conversation context from recent messages
+		// Include last 10 messages to provide context while staying within token limits
+		const recentMessages = this.currentSession.messages.slice(-10);
+		
+		let context = '';
+		recentMessages.forEach(msg => {
+			if (msg.role === 'user') {
+				context += `Human: ${msg.content}\n\n`;
+			} else {
+				context += `Assistant: ${msg.content}\n\n`;
+			}
+		});
+
+		return context;
+	}
+
+	private copyLastOutput() {
+		if (this.currentSession.messages.length === 0) {
+			new Notice('No messages to copy');
+			return;
+		}
+
+		// Find the last AI assistant message
+		const lastAIMessage = [...this.currentSession.messages]
+			.reverse()
+			.find(msg => msg.role === 'assistant');
+
+		if (!lastAIMessage) {
+			new Notice('No AI response found to copy');
+			return;
+		}
+
+		navigator.clipboard.writeText(lastAIMessage.content);
+		new Notice('Last AI response copied to clipboard');
+	}
+
+	private copyAllMessages() {
+		if (this.currentSession.messages.length === 0) {
+			new Notice('No messages to copy');
+			return;
+		}
+
+		let conversationText = `AI Chat Session - ${new Date(this.currentSession.timestamp).toLocaleString()}\n`;
+		conversationText += `System Prompt: ${this.currentSession.systemPrompt}\n`;
+		conversationText += '='.repeat(50) + '\n\n';
+
+		this.currentSession.messages.forEach(message => {
+			const role = message.role === 'user' ? 'You' : 'AI';
+			const timestamp = new Date(message.timestamp).toLocaleTimeString();
+			conversationText += `${role} (${timestamp}):\n${message.content}\n\n`;
+		});
+
+		navigator.clipboard.writeText(conversationText);
+		new Notice('Conversation copied to clipboard');
+	}
+
+	private startNewSession() {
+		// Save current session first
+		this.saveSession();
+
+		// Create new session
+		this.sessionId = this.generateSessionId();
+		this.currentSession = {
+			id: this.sessionId,
+			timestamp: Date.now(),
+			systemPrompt: 'You are a helpful AI assistant.',
+			messages: [] as Array<{
+				role: 'user' | 'assistant';
+				content: string;
+				timestamp: number;
+			}>
+		};
+
+		// Update plugin settings
+		this.plugin.settings.chatHistory.push(this.currentSession);
+		this.plugin.settings.currentChatSessionId = this.sessionId;
+		this.plugin.saveSettings();
+
+		// Update UI
+		this.systemPromptInput.value = this.currentSession.systemPrompt;
+		this.renderMessages();
+		this.userInput.focus();
+
+		// Update session info in header
+		const sessionInfo = this.contentEl.querySelector('.session-info');
+		if (sessionInfo) {
+			sessionInfo.textContent = `Session: ${new Date(this.currentSession.timestamp).toLocaleString()}`;
+		}
+
+		new Notice('Started new chat session');
+	}
+
+	private saveSession() {
+		// Update the session in the history array
+		const sessionIndex = this.plugin.settings.chatHistory.findIndex(s => s.id === this.sessionId);
+		if (sessionIndex >= 0) {
+			this.plugin.settings.chatHistory[sessionIndex] = this.currentSession;
+			console.log(`Updated existing session ${this.sessionId} with ${this.currentSession.messages.length} messages`);
+		} else {
+			console.log(`Session ${this.sessionId} not found in history, this should not happen`);
+		}
+		
+		// Limit history to last 10 sessions to prevent unlimited growth
+		if (this.plugin.settings.chatHistory.length > 10) {
+			this.plugin.settings.chatHistory = this.plugin.settings.chatHistory.slice(-10);
+		}
+
+		this.plugin.saveSettings();
+	}
+
+	onClose() {
+		// Cancel any active request before closing
+		if (this.currentRequestId) {
+			console.log(`Auto-cancelling chat request on modal close: ${this.currentRequestId}`);
+			this.plugin.aiService.cancelRequest(this.currentRequestId);
+			this.currentRequestId = null;
+		}
+		
+		// Save session on close
+		this.saveSession();
+		
+		// Remove added styles
+		const chatStyle = (this as any)._chatStyle;
+		if (chatStyle && chatStyle.parentNode) {
+			document.head.removeChild(chatStyle);
+		}
+	}
+}
+
 // Settings tab
 class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 	plugin: AIMarkdownAssistantPlugin;
@@ -2928,7 +4211,23 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 				.onChange(async (value) => {
 					this.plugin.settings.enableThinking = value;
 					await this.plugin.saveSettings();
+					this.plugin.aiService.setThinkingMode(value);
 					new Notice(`Thinking mode ${value ? 'enabled' : 'disabled'}`);
+				}));
+
+		// Performance Settings Section
+		containerEl.createEl('h3', { text: 'UI Settings' });
+
+		new Setting(containerEl)
+			.setName('Streaming Batch Size')
+			.setDesc('Number of streaming chunks to process before updating the UI. Higher values reduce overhead but may appear less responsive.')
+			.addSlider(slider => slider
+				.setLimits(1, 20, 1)
+				.setValue(this.plugin.settings.streamingBatchSize)
+				.setDynamicTooltip()
+				.onChange(async (value) => {
+					this.plugin.settings.streamingBatchSize = value;
+					await this.plugin.saveSettings();
 				}));
 
 		// Token Limits Section - Collapsible
