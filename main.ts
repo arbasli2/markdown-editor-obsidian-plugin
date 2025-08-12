@@ -1,5 +1,6 @@
 import { App, Editor, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, ItemView, WorkspaceLeaf, requestUrl, TFile } from 'obsidian';
 import { AIService } from './ai-service';
+import { ProviderSettings } from './providers/provider-manager';
 
 /**
  * Enhanced Progress Notice for long-running operations
@@ -101,6 +102,9 @@ interface AIMarkdownAssistantSettings {
 	enableThinking: boolean;
 	// UI optimization settings
 	streamingBatchSize: number;
+	// Provider settings
+	providers: ProviderSettings[];
+	activeProvider: string;
 	// Token limits for different operations
 	tokenLimits: {
 		// Tag suggestion tokens
@@ -160,6 +164,39 @@ const DEFAULT_SETTINGS: AIMarkdownAssistantSettings = {
 	enableThinking: true,
 	// UI optimization settings
 	streamingBatchSize: 5,
+	// Provider settings
+	providers: [
+		{
+			type: 'ollama',
+			name: 'ollama',
+			displayName: 'Ollama (Local)',
+			config: {
+				baseUrl: 'http://localhost:11434'
+			},
+			enabled: true
+		},
+		{
+			type: 'lmstudio',
+			name: 'lmstudio',
+			displayName: 'LM Studio (Local)',
+			config: {
+				baseUrl: 'http://localhost:1234',
+				apiKey: 'lm-studio'
+			},
+			enabled: false
+		},
+		{
+			type: 'openai',
+			name: 'openai',
+			displayName: 'OpenAI (Cloud)',
+			config: {
+				baseUrl: 'https://api.openai.com',
+				apiKey: ''
+			},
+			enabled: false
+		}
+	],
+	activeProvider: 'ollama',
 	// Default token limits for different operations
 	tokenLimits: {
 		tagSuggestion: {
@@ -199,15 +236,44 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 	async onload() {
 		await this.loadSettings();
 
-		// Initialize AI service
-		console.log('AI Assistant - Initializing AI service with URL:', this.settings.ollamaUrl);
-		this.aiService = new AIService(this.settings.ollamaUrl);
+		// Initialize AI service with provider settings
+		console.log('AI Assistant - Initializing AI service with providers');
+		this.aiService = new AIService(this.settings.providers);
+		
+		// Set the active provider
+		if (this.settings.activeProvider) {
+			console.log(`AI Assistant - Setting active provider to: ${this.settings.activeProvider}`);
+			
+			// Ensure the active provider is enabled
+			const activeProviderSettings = this.settings.providers.find(p => p.type === this.settings.activeProvider);
+			if (activeProviderSettings && !activeProviderSettings.enabled) {
+				console.log(`AI Assistant - Enabling provider: ${this.settings.activeProvider}`);
+				activeProviderSettings.enabled = true;
+				await this.saveSettings();
+			}
+			
+			const success = this.aiService.setActiveProvider(this.settings.activeProvider);
+			console.log(`AI Assistant - Active provider set success: ${success}`);
+			const activeProvider = this.aiService.getActiveProvider();
+			console.log(`AI Assistant - Confirmed active provider: ${activeProvider?.getDisplayName() || 'None'}`);
+		} else {
+			// Auto-select the best available provider
+			console.log('AI Assistant - No active provider set, auto-selecting...');
+			const selectedProvider = await this.aiService.autoSelectProvider();
+			if (selectedProvider) {
+				this.settings.activeProvider = selectedProvider;
+				console.log(`AI Assistant - Auto-selected provider: ${selectedProvider}`);
+				await this.saveSettings();
+			}
+		}
+		
 		// Set settings reference for token limits configuration
 		this.aiService.setSettings(this.settings);
 		console.log('AI Assistant - Setting models after initialization:');
 		console.log('  - Generation model:', this.settings.generationModel);
 		console.log('  - Embedding model:', this.settings.embeddingModel);
 		console.log('  - Thinking mode:', this.settings.enableThinking);
+		console.log('  - Active provider:', this.settings.activeProvider);
 		this.aiService.setGenerationModel(this.settings.generationModel);
 		this.aiService.setEmbeddingModel(this.settings.embeddingModel);
 		this.aiService.setThinkingMode(this.settings.enableThinking);
@@ -347,10 +413,11 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		});
 
 		this.addCommand({
-			id: 'test-ollama-connection',
-			name: 'Test Ollama Connection',
+			id: 'test-ai-connection',
+			name: 'Test AI Provider Connection',
 			callback: async () => {
-				const notice = new Notice('Testing Ollama connection...', 0);
+				const providerName = this.aiService.getActiveProvider()?.getDisplayName() || 'AI Provider';
+				const notice = new Notice(`Testing ${providerName} connection...`, 0);
 				
 				try {
 					const result = await this.aiService.testConnection();
@@ -507,7 +574,14 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		await this.saveData(this.settings);
 		// Update AI service when settings change
 		if (this.aiService) {
-			this.aiService.baseUrl = this.settings.ollamaUrl;
+			// Update provider settings
+			this.aiService.updateProviderSettings(this.settings.providers);
+			
+			// Set active provider
+			if (this.settings.activeProvider) {
+				this.aiService.setActiveProvider(this.settings.activeProvider);
+			}
+			
 			// Update settings reference for token limits
 			this.aiService.setSettings(this.settings);
 			console.log('AI Assistant - Setting generation model in AI service to:', this.settings.generationModel);
@@ -522,7 +596,7 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 	}
 
 	/**
-	 * Refresh available models from Ollama
+	 * Refresh available models from active AI provider
 	 */
 	async refreshAvailableModels(): Promise<string[]> {
 		try {
@@ -1201,7 +1275,6 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			
 			const similarNotes = await this.aiService.findSimilarNotes(
 				contentData.content,
-				currentFilePath,
 				vaultPath,
 				this.settings.maxSimilarNotes
 			);
@@ -1276,7 +1349,7 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 			if (models.length > 0) {
 				new Notice(`Found ${models.length} available models`);
 			} else {
-				new Notice('No models found. Check Ollama connection.');
+				new Notice('No models found. Check AI provider connection.');
 			}
 			// Update any open sidebar
 			this.updateSidebarModelDisplay();
@@ -1289,11 +1362,22 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 	 * Shared method for testing connection with consistent feedback
 	 */
 	async testConnectionWithFeedback(showNotice: boolean = true): Promise<boolean> {
-		const isAvailable = await this.aiService.isOllamaAvailable();
-		if (showNotice) {
-			new Notice(isAvailable ? 'Successfully connected to Ollama!' : 'Could not connect to Ollama. Check URL and server status.');
+		try {
+			const result = await this.aiService.testConnection();
+			if (showNotice) {
+				const providerName = this.aiService.getActiveProvider()?.getDisplayName() || 'Unknown';
+				new Notice(result.success ? 
+					`Successfully connected to ${providerName}!` : 
+					`Could not connect to ${providerName}. ${result.message}`
+				);
+			}
+			return result.success;
+		} catch (error) {
+			if (showNotice) {
+				new Notice(`Connection test failed: ${error}`);
+			}
+			return false;
 		}
-		return isAvailable;
 	}
 
 	/**
@@ -1313,7 +1397,7 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		try {
 			const models = await this.aiService.getAvailableGenerationModels();
 			if (models.length === 0) {
-				new Notice('No models available. Refresh models first or check Ollama connection.');
+				new Notice('No models available. Refresh models first or check AI provider connection.');
 				return;
 			}
 			
@@ -1342,7 +1426,7 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 		try {
 			const models = await this.aiService.getAvailableEmbeddingModels();
 			if (models.length === 0) {
-				new Notice('No embedding models available. Refresh models first or check Ollama connection.');
+				new Notice('No embedding models available. Refresh models first or check AI provider connection.');
 				return;
 			}
 			
@@ -1498,7 +1582,6 @@ export default class AIMarkdownAssistantPlugin extends Plugin {
 						const vaultPath = (this.app.vault.adapter as any).basePath;
 						const similarNotes = await this.aiService.findSimilarNotes(
 							content,
-							null,
 							vaultPath,
 							this.settings.maxSimilarNotes
 						);
@@ -1859,7 +1942,7 @@ class AIAssistantView extends ItemView {
 		const statusSection = this.createCollapsibleSection(container, "📡 Connection Status", "status");
 		const statusContent = statusSection.content;
 
-		const testConnectionBtn = statusContent.createEl("button", { text: "Test Ollama Connection", cls: "ai-button" });
+		const testConnectionBtn = statusContent.createEl("button", { text: "Test AI Connection", cls: "ai-button" });
 		const statusEl = statusContent.createEl("div", { cls: "connection-status" });
 
 		// Add cancel all requests button
@@ -1872,7 +1955,8 @@ class AIAssistantView extends ItemView {
 		testConnectionBtn.addEventListener("click", async () => {
 			// Show immediate feedback and update status element
 			const isAvailable = await this.plugin.testConnectionWithFeedback(true); // Show notice for immediate feedback
-			statusEl.setText(isAvailable ? "✅ Ollama is available" : "❌ Ollama is not available");
+			const providerName = this.plugin.aiService.getActiveProvider()?.getDisplayName() || 'AI Provider';
+			statusEl.setText(isAvailable ? `✅ ${providerName} is available` : `❌ ${providerName} is not available`);
 			statusEl.className = isAvailable ? "status-success" : "status-error";
 		});
 
@@ -1909,7 +1993,8 @@ class AIAssistantView extends ItemView {
 		// Initial connection test
 		setTimeout(async () => {
 			const isAvailable = await this.plugin.testConnectionWithFeedback(false);
-			statusEl.setText(isAvailable ? "✅ Connected to Ollama" : "❌ Cannot connect to Ollama");
+			const providerName = this.plugin.aiService.getActiveProvider()?.getDisplayName() || 'AI Provider';
+			statusEl.setText(isAvailable ? `✅ Connected to ${providerName}` : `❌ Cannot connect to ${providerName}`);
 			statusEl.className = isAvailable ? "status-success" : "status-error";
 			updateActiveRequestsStatus(); // Initial status update
 		}, 1000);
@@ -3026,7 +3111,6 @@ class TextAnalysisModal extends Modal {
 				const vaultPath = (this.app.vault.adapter as any).basePath;
 				const similarNotes = await this.plugin.aiService.findSimilarNotes(
 					this.content,
-					null,
 					vaultPath,
 					this.plugin.settings.maxSimilarNotes
 				);
@@ -3096,7 +3180,7 @@ class ModelSelectionModal extends Modal {
 
 		if (this.availableModels.length === 0) {
 			modelListEl.createEl("p", { 
-				text: "No models available. Make sure Ollama is running and has models installed.",
+				text: "No models available. Make sure your AI provider is running and has models installed.",
 				cls: "no-models-message"
 			});
 		} else {
@@ -3769,7 +3853,6 @@ class AIChatModal extends Modal {
 				0.7, // temperature
 				undefined, // max tokens (unlimited)
 				requestId,
-				this.currentSession.systemPrompt,
 				(chunk: string, fullText: string, metadata?: any) => {
 					// Update the AI message in real-time
 					this.currentSession.messages[aiMessageIndex].content = fullText;
@@ -3813,10 +3896,11 @@ class AIChatModal extends Modal {
 					if (fullText.length % 50 === 0) {
 						this.saveSession();
 					}
-				}
-			);
+				},
+			this.currentSession.systemPrompt // system prompt parameter
+		);
 
-			// Only update final response if it's different and not empty
+		// Only update final response if it's different and not empty
 			// The streaming callback already updates the content, so we only need to update if there's a difference
 			if (aiResponse && aiResponse !== this.currentSession.messages[aiMessageIndex].content) {
 				this.currentSession.messages[aiMessageIndex].content = aiResponse;
@@ -4025,16 +4109,129 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 
 		containerEl.createEl('h2', { text: 'AI Markdown Assistant Settings' });
 
+		// Provider Management Section
+		containerEl.createEl('h3', { text: 'AI Provider Configuration' });
+
+		// Provider status display
+		const statusEl = containerEl.createEl('div', { cls: 'provider-status' });
+		const updateStatus = async () => {
+			try {
+				const activeProvider = this.plugin.aiService.getActiveProvider();
+				if (activeProvider) {
+					const testResult = await activeProvider.testConnection();
+					statusEl.innerHTML = `
+						<p><strong>Active Provider:</strong> ${activeProvider.getDisplayName()}</p>
+						<p><strong>Status:</strong> ${testResult.success ? '🟢 Connected' : '🔴 Disconnected'}</p>
+						${!testResult.success ? `<p><strong>Error:</strong> ${testResult.message}</p>` : ''}
+					`;
+				} else {
+					statusEl.innerHTML = '<p><strong>Status:</strong> 🔴 No active provider</p>';
+				}
+			} catch (error) {
+				statusEl.innerHTML = `<p><strong>Status:</strong> 🔴 Error checking status: ${error}</p>`;
+			}
+		};
+		
+		// Initial status update
+		updateStatus();
+
+		// Active provider selection
 		new Setting(containerEl)
-			.setName('Ollama URL')
-			.setDesc('The URL where Ollama is running')
-			.addText(text => text
-				.setPlaceholder('http://localhost:11434')
-				.setValue(this.plugin.settings.ollamaUrl)
-				.onChange(async (value) => {
-					this.plugin.settings.ollamaUrl = value;
+			.setName('Active Provider')
+			.setDesc('Choose which AI service to use')
+			.addDropdown(dropdown => {
+				dropdown.addOption('ollama', 'Ollama (Local)');
+				dropdown.addOption('lmstudio', 'LMStudio (Local)');
+				dropdown.addOption('openai', 'OpenAI (Cloud)');
+				
+				dropdown.setValue(this.plugin.settings.activeProvider);
+				dropdown.onChange(async (value: 'ollama' | 'lmstudio' | 'openai') => {
+					// Enable the selected provider and disable others to avoid conflicts
+					for (const provider of this.plugin.settings.providers) {
+						provider.enabled = (provider.type === value);
+					}
+					
+					this.plugin.settings.activeProvider = value;
 					await this.plugin.saveSettings();
-				}));
+					this.plugin.aiService.setActiveProvider(value);
+					new Notice(`Switched to ${value} provider`);
+					// Refresh the display to show relevant settings and update status
+					this.display();
+				});
+			});
+
+		// Get current provider settings
+		const currentProviderSettings = this.plugin.settings.providers.find(p => p.type === this.plugin.settings.activeProvider);
+		if (!currentProviderSettings) {
+			containerEl.createEl('p', { text: 'Provider settings not found. Please check your configuration.' });
+			return;
+		}
+
+		// Provider-specific settings
+		if (this.plugin.settings.activeProvider === 'ollama') {
+			new Setting(containerEl)
+				.setName('Ollama URL')
+				.setDesc('The URL where Ollama is running')
+				.addText(text => text
+					.setPlaceholder('http://localhost:11434')
+					.setValue(currentProviderSettings.config.baseUrl || 'http://localhost:11434')
+					.onChange(async (value) => {
+						currentProviderSettings.config.baseUrl = value;
+						await this.plugin.saveSettings();
+					}));
+		} else if (this.plugin.settings.activeProvider === 'lmstudio') {
+			new Setting(containerEl)
+				.setName('LMStudio URL')
+				.setDesc('The URL where LMStudio is running')
+				.addText(text => text
+					.setPlaceholder('http://localhost:1234')
+					.setValue(currentProviderSettings.config.baseUrl || 'http://localhost:1234')
+					.onChange(async (value) => {
+						currentProviderSettings.config.baseUrl = value;
+						await this.plugin.saveSettings();
+					}));
+		} else if (this.plugin.settings.activeProvider === 'openai') {
+			new Setting(containerEl)
+				.setName('OpenAI API Key')
+				.setDesc('Your OpenAI API key')
+				.addText(text => text
+					.setPlaceholder('sk-...')
+					.setValue(currentProviderSettings.config.apiKey || '')
+					.onChange(async (value) => {
+						currentProviderSettings.config.apiKey = value;
+						await this.plugin.saveSettings();
+					}));
+
+			new Setting(containerEl)
+				.setName('OpenAI Base URL')
+				.setDesc('Custom OpenAI-compatible API base URL (optional)')
+				.addText(text => text
+					.setPlaceholder('https://api.openai.com/v1')
+					.setValue(currentProviderSettings.config.baseUrl || 'https://api.openai.com/v1')
+					.onChange(async (value) => {
+						currentProviderSettings.config.baseUrl = value;
+						await this.plugin.saveSettings();
+					}));
+		}
+
+		// Legacy Ollama URL setting (for backward compatibility)
+		if (this.plugin.settings.activeProvider === 'ollama') {
+			new Setting(containerEl)
+				.setName('Ollama URL (Legacy)')
+				.setDesc('Kept for backward compatibility - changes sync with provider settings')
+				.addText(text => text
+					.setPlaceholder('http://localhost:11434')
+					.setValue(this.plugin.settings.ollamaUrl)
+					.onChange(async (value) => {
+						this.plugin.settings.ollamaUrl = value;
+						// Also update the provider settings
+						const ollamaProvider = this.plugin.settings.providers.find(p => p.type === 'ollama');
+						if (ollamaProvider) {
+							ollamaProvider.config.baseUrl = value;
+						}
+						await this.plugin.saveSettings();
+					}));
+		}
 
 		// Model Management Section
 		containerEl.createEl('h3', { text: 'Model Management' });
@@ -4463,12 +4660,26 @@ class AIMarkdownAssistantSettingTab extends PluginSettingTab {
 		// Test connection button
 		new Setting(containerEl)
 			.setName('Test Connection')
-			.setDesc('Test connection to Ollama server')
+			.setDesc(`Test connection to ${this.plugin.settings.activeProvider} provider`)
 			.addButton(button => button
 				.setButtonText('Test Connection')
 				.setCta()
 				.onClick(async () => {
-					await this.plugin.testConnectionWithFeedback(true); // Show notice for settings
+					button.setButtonText('Testing...');
+					button.setDisabled(true);
+					try {
+						const result = await this.plugin.aiService.testConnection();
+						if (result.success) {
+							new Notice(`✅ Connected to ${this.plugin.settings.activeProvider} successfully!`);
+						} else {
+							new Notice(`❌ Connection failed: ${result.message}`);
+						}
+					} catch (error) {
+						new Notice(`❌ Connection error: ${error}`);
+					} finally {
+						button.setButtonText('Test Connection');
+						button.setDisabled(false);
+					}
 				}));
 	}
 }
